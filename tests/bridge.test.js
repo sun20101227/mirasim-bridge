@@ -230,10 +230,18 @@ test('safe registration and serialized scheduler transitions', async () => {
     b.s2.setSchedulable = async (_, id, enabled) => { events.push(enabled ? 'resume' : 'pause'); };
     b.s2.updateAccount = async () => events.push('update');
     b.s2.syncModels = async () => { events.push('sync'); throw Error('unreachable'); };
+    // Default (sync_models=false): registration never touches sub2api model sync/mapping.
+    const defaultResult = await b.cmdRegister(cfg, { flags: {} });
+    assert.deepEqual(events, ['create', 'pause', 'update']);
+    assert.equal(defaultResult.reachable, true);
+    assert.equal(b.loadState(cfg).account_id, 123);
+    // Opt-in (sync_models=true): failed sync-upstream keeps account paused & unreachable.
+    events.length = 0;
+    cfg.sub2api.sync_models = true;
     const result = await b.cmdRegister(cfg, { flags: {} });
     assert.deepEqual(events, ['create', 'pause', 'update', 'sync', 'pause']);
     assert.equal(result.reachable, false);
-    assert.equal(b.loadState(cfg).account_id, 123);
+    cfg.sub2api.sync_models = false;
     // Keep a pool assignment changed by the operator across bridge restarts.
     b.s2.findAccountByName = async () => ({ id: 123, group_ids: [8], credentials: {} });
     let existingPatch;

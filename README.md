@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.8**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.9**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.9**：默认关闭通过 sub2api 管理员密钥自动更新/覆写账号模型列表（`sub2api.sync_models: false`）——启动注册、健康循环与手动恢复不再调用 `sync-upstream` 或覆写 `credentials.model_mapping`（避免把 sub2api 侧手动配置好的模型列表如含 DeepSeek 的 OpenAI 账号覆盖成仅剩 GPT），自动 PAUSE/RESUME、额度备注同步、并发同步等其余功能保持不变。
 
 **0.9.8**：适配 Mirasim 按额度计费模型并彻底区分**个人额度（Personal · `/v1/limits`）**与**空间额度（Space · `/v2/machines`）**——支持纯额度响应、在概览/账号列表/sub2api 备注中分账展示具体余额与付费来源、支持一键在空间额度与个人额度间双向切换，并移除缺少旧订阅到期时间导致的误报告警；修复生产日志暴露的 30 秒死循环探测刷屏（`needsReauth` 死凭证自动停探且支持磁盘替换凭证热恢复、`429 credit_exhausted_shared` 严格遵守 `retry-after` 探测冷却）、`sub2apiRequest` 吞掉服务端错误信息（明确提示 404 不存在分组）、多账号 `ScheduleState` 调度日志缺少账号标识，以及 `sync-upstream` 在登录失效时误报拓扑错误。
 

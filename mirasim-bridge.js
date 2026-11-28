@@ -32,7 +32,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.8';
+const VERSION = '0.9.9';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -72,6 +72,8 @@ const DEFAULT_CONFIG = {
     concurrency: 2,
     public_base_url: '',
     manage_existing_groups: false,
+    // 默认关闭：不通过 sub2api 管理密钥自动覆写账号的 model_mapping（由 sub2api 侧自行管理模型列表）
+    sync_models: false,
     // Codex 专用账号：platform=openai，sub2api 原样转发 /v1/responses 给桥接器（不经 Responses→Messages 转换、
     // 不注入 Claude 身份提示词）。需要 backend=relay，并放进一个 openai 平台分组。
     openai_account: { enabled: false, account_name: '', group_ids: [] },
@@ -332,6 +334,7 @@ function validateConfig(cfg) {
       || cfg.keepalive.respawn_backoff_sec.some((n) => !Number.isFinite(n) || n < 1)) throw new Error('respawn_backoff_sec 必须是非空正数数组');
   if (!Array.isArray(cfg.sub2api.group_ids) || cfg.sub2api.group_ids.some((n) => !Number.isInteger(n) || n < 1)) throw new Error('group_ids 必须是正整数数组');
   if (typeof cfg.sub2api.manage_existing_groups !== 'boolean') throw new Error('manage_existing_groups 必须是布尔值');
+  if (typeof cfg.sub2api.sync_models !== 'boolean') throw new Error('sub2api.sync_models 必须是布尔值');
   const oa = cfg.sub2api.openai_account;
   if (!isPlainObject(oa) || typeof oa.enabled !== 'boolean' || typeof oa.account_name !== 'string'
       || !Array.isArray(oa.group_ids) || oa.group_ids.some((g) => !Number.isInteger(g) || g < 1)) {
@@ -4292,36 +4295,41 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       warn(`${tag} 健康探测：没有可用的 agent 会话`);
     }
 
-    // 反向可达性：只在还没通过时定期重试。额度耗尽但 /v1/model-roster 可用时，
-    // 也同步 model_mapping（bridge 的 /v1/models 会自动降级到 roster），避免 sub2api 长期停在默认 12 个模型；
-    // 账号仍因 forwardOk=false 保持暂停，不会被误恢复调度。
+    // 反向模型同步：默认关闭（sub2api.sync_models=false），避免用管理员密钥覆写 sub2api 侧手动配置的 model_mapping。
+    // 关闭时仅由正向探测与退避/暂停状态决定调度，不再主动调用 sync-upstream 或写回 model_mapping。
     const canSyncModels = forwardOk || Boolean(ctx.lastProbeFailure?.kind === 'quota' && ctx.roster && rosterIds(ctx.roster).length > 0);
-    if (ctx.sm && canSyncModels && (!ctx.reachable || tickCount % recheckEvery === 0)) {
-      try {
-        const synced = await syncAccountModels(cfg, ctx.sm.accountId, {
-          beforeWrite: () => ctx.sm.pause('更新上游模型映射'),
-        });
-        const list = synced.models;
-        if (list.length && !ctx.reachable) log(`${tag} 反向可达性恢复：sub2api 已能打通桥接器（模型 ${list.length} 个）`);
-        ctx.reachable = list.length > 0;
-      } catch (err) {
-        ctx.reachable = false;
-        log(`${tag} 反向可达性仍未通过：${err.message}`);
+    if (!cfg.sub2api.sync_models) {
+      if (ctx.sm && !reauthBlocked) ctx.reachable = true;
+      if (ctx.codex.sm && !reauthBlocked) ctx.codex.reachable = true;
+    } else {
+      if (ctx.sm && canSyncModels && (!ctx.reachable || tickCount % recheckEvery === 0)) {
+        try {
+          const synced = await syncAccountModels(cfg, ctx.sm.accountId, {
+            beforeWrite: () => ctx.sm.pause('更新上游模型映射'),
+          });
+          const list = synced.models;
+          if (list.length && !ctx.reachable) log(`${tag} 反向可达性恢复：sub2api 已能打通桥接器（模型 ${list.length} 个）`);
+          ctx.reachable = list.length > 0;
+        } catch (err) {
+          ctx.reachable = false;
+          log(`${tag} 反向可达性仍未通过：${err.message}`);
+        }
       }
-    }
 
-    const codex = ctx.codex;
-    if (codex.sm && canSyncModels && (!codex.reachable || tickCount % recheckEvery === 0)) {
-      try {
-        const synced = await syncAccountModels(cfg, codex.sm.accountId, {
-          account: codexAccount, beforeWrite: () => codex.sm.pause('更新 Codex 模型映射'),
-        });
-        codex.reachable = synced.models.length > 0;
-      } catch (err) {
-        codex.reachable = false;
-        log(`${tag} Codex 账号反向可达性未通过：${err.message}`);
+      const codex = ctx.codex;
+      if (codex.sm && canSyncModels && (!codex.reachable || tickCount % recheckEvery === 0)) {
+        try {
+          const synced = await syncAccountModels(cfg, codex.sm.accountId, {
+            account: codexAccount, beforeWrite: () => codex.sm.pause('更新 Codex 模型映射'),
+          });
+          codex.reachable = synced.models.length > 0;
+        } catch (err) {
+          codex.reachable = false;
+          log(`${tag} Codex 账号反向可达性未通过：${err.message}`);
+        }
       }
     }
+    const codex = ctx.codex;
 
     if (ctx.shuttingDown) return;
     if (!reauthBlocked && !t?.relay?.needsReauth?.()) {
@@ -4585,14 +4593,18 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg), { tag = '' } =
 
   remember({ account_id: id, account_name: name, base_url: baseUrl });
 
-  // 收尾：拉真实模型列表（§2.3a）。
-  //
-  // 这一步同时是**唯一一个从 sub2api 那侧出发、能证明它够得着桥接器的检查**：
-  // sync-upstream 会让 sub2api 去打 base_url。成功 = 反向可达，失败 = 账号必须保持暂停，
-  // 否则它会带着一个连不通的 base_url 待在池子里，把真实用户流量变成 5xx。
+  // 默认关闭通过 sub2api 管理接口自动同步/覆写 model_mapping（sub2api.sync_models=false），
+  // 避免覆盖用户在 sub2api 中手动配置的模型列表（如在 openai 账号里保留 deepseek/gpt 等）。
   const reauthState = relayReauthState(cfg);
   let reachable = false;
-  if (reauthState) {
+  if (!cfg.sub2api.sync_models) {
+    if (reauthState) {
+      warn(`${prefix}当前账号 Mirasim 登录已失效（${reauthState.reason || 'refresh_rejected'}），账号将保持暂停，请先重新登录。`);
+    } else {
+      reachable = true;
+      log(`${prefix}已关闭通过 sub2api 管理接口更新模型列表（sub2api.sync_models=false），保留 sub2api 侧的模型映射。`);
+    }
+  } else if (reauthState) {
     warn(`${prefix}跳过 sync-upstream：当前账号 Mirasim 登录已失效（${reauthState.reason || 'refresh_rejected'}），请先重新登录。`);
   } else {
     log(`${prefix}同步上游模型列表（sync-upstream，同时验证 sub2api → 桥接器 反向可达）…`);
@@ -4641,7 +4653,9 @@ async function cmdResume(cfg) {
   const id = (await s2.findAccountByName(cfg, cfg.sub2api.account_name) || {}).id;
   if (!id) return fatal('找不到账号，先跑 register');
   const sm = new ScheduleState(cfg, id);
-  await syncAccountModels(cfg, id, { beforeWrite: () => sm.pause('手动恢复前更新模型映射') });
+  if (cfg.sub2api.sync_models) {
+    await syncAccountModels(cfg, id, { beforeWrite: () => sm.pause('手动恢复前更新模型映射') });
+  }
   const ok = await sm.resume('手动');
   if (!ok) process.exitCode = 1;
 }

@@ -231,13 +231,20 @@ test('health tick keeps a held account paused and registers late accounts', asyn
   ctx.sm = { accountId: 1, desired: 'on', async onProbe(h) { probes.push(h); }, async pause() { return true; } };
   ctx.reachable = true;
   const original = { ...b.s2 };
-  b.s2.syncModels = async () => ({ data: [{ id: 'claude-opus-5' }] });
+  let syncCalls = 0, updateCalls = 0;
+  b.s2.syncModels = async () => { syncCalls++; return { data: [{ id: 'claude-opus-5' }] }; };
   b.s2.getAccount = async () => ({ platform: 'anthropic', type: 'apikey', name: 'mira-main', credentials: { model_mapping: { 'claude-opus-5': 'claude-opus-5' } } });
+  b.s2.updateAccount = async () => { updateCalls++; };
   b.s2.listModels = async () => [{ id: 'claude-opus-5' }];
   t.after(() => Object.assign(b.s2, original));
   const acct = { key: 'main', cfg, ctx };
   await b.accountHealthTick(acct, { tickCount: 1, withSub2api: true, args: { flags: {} }, recheckEvery: 10 });
   assert.deepEqual(probes, [true]); assert.equal(ctx.lastHealthy, true);
+  // Even on a recheck tick (tickCount % recheckEvery === 0), default sync_models=false never calls syncModels or overwrites model_mapping.
+  await b.accountHealthTick(acct, { tickCount: 10, withSub2api: true, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(syncCalls, 0, 'health tick must not sync/overwrite sub2api models when sync_models=false');
+  assert.equal(updateCalls, 0);
+  probes.length = 1;
   ctx.hold = true;
   await b.accountHealthTick(acct, { tickCount: 2, withSub2api: true, args: { flags: {} }, recheckEvery: 10 });
   assert.deepEqual(probes, [true, false], 'held account is reported unhealthy so it never resumes');

@@ -986,8 +986,8 @@ function renderFamilies() {
     text.append(node('b', familyName(family)), node('span', `已启用 ${on} / ${rows.length}`));
     const enable = on < rows.length, button = node('button', enable ? '全部启用' : '全部停用', enable ? 'secondary small' : 'danger small');
     button.addEventListener('click', guarded(async () => {
-      if (!await ask({ title: `${enable ? '启用' : '停用'} ${familyName(family)} 系列的全部模型？`, message: '保存后下一次健康检查同步到 sub2。', confirmLabel: enable ? '启用' : '停用', tone: enable ? 'default' : 'danger' })) return;
-      const r = await api('models/family', scoped({ family, enabled: enable }, scope), scope.target); notice(`已${enable ? '启用' : '停用'} ${r.changed} 个 ${familyName(family)} 模型，sub2 映射将在下一次健康检查同步。`); if (sameAccount(scope)) await models();
+      if (!await ask({ title: `${enable ? '启用' : '停用'} ${familyName(family)} 系列的全部模型？`, message: '保存后立即作用于桥接器 /v1/models；桥接器默认不再自动改写 sub2 的模型映射。', confirmLabel: enable ? '启用' : '停用', tone: enable ? 'default' : 'danger' })) return;
+      const r = await api('models/family', scoped({ family, enabled: enable }, scope), scope.target); notice(`已${enable ? '启用' : '停用'} ${r.changed} 个 ${familyName(family)} 模型（已生效于桥接器；如需同步请到 sub2api 手动刷新模型列表）。`); if (sameAccount(scope)) await models();
     }));
     box.append(text, button); $('families').append(box);
   }
@@ -1052,7 +1052,7 @@ function renderModels(scope = { ...selected }) {
         const toggle = node('button', m.enabled ? '停用' : '启用', m.enabled ? 'quiet small' : 'secondary small');
         toggle.addEventListener('click', guarded(async () => {
           await api('model', scoped({ id: m.id, enabled: !m.enabled }, scope), scope.target);
-          notice('配置已保存，sub2 模型映射会在下一次健康检查同步。');
+          notice('配置已保存并立即生效于桥接器；桥接器不再自动改写 sub2 的模型列表。');
           if (sameAccount(scope)) await models();
         }));
         actions.append(toggle);

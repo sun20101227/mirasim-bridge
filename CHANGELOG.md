@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.9 — 2026-11-28（默认关闭通过 sub2api 管理员密钥更新模型列表）
+- **新增 `sub2api.sync_models` 开关并默认关闭（`false`）**：`cmdRegister`、`accountHealthTick`、`cmdResume` 默认不再通过 sub2api 管理员密钥调用 `models/sync-upstream` 或 `PUT` 覆写 `credentials.model_mapping`，彻底避免桥接器定期把 sub2api 侧手动配置的模型列表（例如含 DeepSeek 的 OpenAI 账号）覆盖成仅剩 GPT。
+- **其余功能保持不变**：账号注册/更新（完整保留已有 `credentials.model_mapping`）、健康探测、自动 `PAUSE` / `RESUME` 调度、个人/空间额度备注同步与并发同步等全部照常工作。
+- 更新 `config.example.json`、网页控制台模型目录/Codex 提示文案，以及 `tests/bridge.test.js`、`tests/codex-account.test.js`、`tests/hosted-accounts.test.js` 回归测试。
+
 ## 0.9.8 — 2026-11-28（适配按额度计费、个人/空间双账本分离与探测/日志治理）
 - **适配 Mirasim 按额度计费，彻底区分「个人额度」与「空间额度」**：
   - `lib/quota.js`：`summarizeLimits()` 支持顶层纯额度结构（`balance`/`remaining`/`budget`/`used`）并输出 `ledger: 'personal'` 与 `personal` 摘要；`quotaNote()` 将 sub2api 账号备注明确拆分为 `【个人额度（Personal · /v1/limits）】`（含具体余额/总额/已用数值）与 `【空间额度（Space · /v2/machines）】` 两段，不再为无到期时间账号写入无意义的过期占位文案。

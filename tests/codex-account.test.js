@@ -23,7 +23,7 @@ test('managed accounts: Codex account needs explicit opt-in and the relay backen
   assert.throws(() => b.validateConfig(cfg), /openai_account/);
 });
 
-test('Codex account registers as openai, maps GPT models only, and keeps main state intact', async () => {
+test('Codex account registers as openai without overwriting model_mapping by default, and keeps main state intact', async () => {
   const original = { ...b.s2 };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-codex-'));
   const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
@@ -32,24 +32,36 @@ test('Codex account registers as openai, maps GPT models only, and keeps main st
   cfg.sub2api.openai_account = { enabled: true, account_name: 'mira-codex', group_ids: [20] };
   cfg.constraints.disabled_models = [];
   const codex = b.managedAccounts(cfg).find((a) => a.key === 'codex');
-  let created, stored = { id: 77, name: 'mira-codex', platform: 'openai', type: 'apikey', credentials: {} }, searched;
+  let created, syncCalls = 0, stored = { id: 77, name: 'mira-codex', platform: 'openai', type: 'apikey',
+    credentials: { model_mapping: { 'deepseek-v4': 'deepseek-v4', 'gpt-6-astra': 'gpt-6-astra' } } }, searched;
   try {
     b.s2.findAccountByName = async (_, name, platform) => { searched = [name, platform]; return null; };
     b.s2.createAccount = async (_, body) => { created = body; return { id: 77 }; };
     b.s2.setSchedulable = async () => {};
     b.s2.updateAccount = async (_, id, patch) => { if (patch.credentials) stored = { ...stored, credentials: patch.credentials }; };
     b.s2.getAccount = async () => stored;
-    b.s2.syncModels = async () => ({ models: ['claude-opus-5', 'gpt-6-astra', 'gpt-6-sol', 'kimi-k3'].map((id) => ({ id })) });
+    b.s2.syncModels = async () => { syncCalls++; return { models: ['claude-opus-5', 'gpt-6-astra', 'gpt-6-sol', 'kimi-k3'].map((id) => ({ id })) }; };
     b.s2.listModels = async () => Object.keys(stored.credentials.model_mapping || {}).map((id) => ({ id }));
     fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ account_id: 103, account_name: 'mirasim-cloud' }));
+    // Default (sub2api.sync_models=false): never calls syncModels or overwrites user model_mapping.
     const result = await b.cmdRegister(cfg, { flags: {} }, codex);
     assert.deepEqual(searched, ['mira-codex', 'openai']);
     assert.equal(created.platform, 'openai'); assert.equal(created.name, 'mira-codex');
-    assert.deepEqual(Object.keys(stored.credentials.model_mapping), ['gpt-6-astra', 'gpt-6-sol']);
+    assert.equal(syncCalls, 0, 'sync_models=false must not call sync-upstream');
+    assert.deepEqual(Object.keys(stored.credentials.model_mapping).sort(), ['deepseek-v4', 'gpt-6-astra'], 'existing sub2api model_mapping preserved');
     assert.deepEqual(result, { id: 77, reachable: true });
     const state = b.loadState(cfg);
     assert.equal(state.account_id, 103, 'main account record untouched');
     assert.equal(state.codex.account_id, 77);
+    // Updating an existing account also preserves its manual model_mapping (including deepseek).
+    b.s2.findAccountByName = async () => stored;
+    await b.cmdRegister(cfg, { flags: {} }, codex);
+    assert.deepEqual(Object.keys(stored.credentials.model_mapping).sort(), ['deepseek-v4', 'gpt-6-astra']);
+    assert.equal(syncCalls, 0);
+    // Explicit opt-in (sync_models=true) still enforces GPT-only mapping if enabled.
+    cfg.sub2api.sync_models = true;
+    await b.cmdRegister(cfg, { flags: {} }, codex);
+    assert.deepEqual(Object.keys(stored.credentials.model_mapping), ['gpt-6-astra', 'gpt-6-sol']);
     // A same-named anthropic account must never be mistaken for the Codex account.
     stored = { ...stored, platform: 'anthropic' };
     await assert.rejects(b.syncAccountModels(cfg, 77, { account: codex }), /不一致/);

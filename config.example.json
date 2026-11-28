@@ -21,7 +21,8 @@
     "priority": 0,
     "concurrency": 2,
     "public_base_url": "",
-    "manage_existing_groups": false
+    "manage_existing_groups": false,
+    "sync_models": false
   },
   "bridge_secret": "",
   "quota": {
