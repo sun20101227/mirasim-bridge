@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.9**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.10**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.10**：移除 `/v1/responses` 与 `/v1/responses/compact` 对 `gpt-` 模型前缀的本地硬拦截，允许 `deepseek-flash` 等非 GPT 模型透传至上游，同时限制 `gpt_default_effort` 仅作用于 `gpt-*` 模型。
 
 **0.9.9**：默认关闭通过 sub2api 管理员密钥自动更新/覆写账号模型列表（`sub2api.sync_models: false`）——启动注册、健康循环与手动恢复不再调用 `sync-upstream` 或覆写 `credentials.model_mapping`（避免把 sub2api 侧手动配置好的模型列表如含 DeepSeek 的 OpenAI 账号覆盖成仅剩 GPT），自动 PAUSE/RESUME、额度备注同步、并发同步等其余功能保持不变。
 

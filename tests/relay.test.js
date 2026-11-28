@@ -48,6 +48,9 @@ test('Responses normalization/aggregation preserves tool and opaque items and de
   assert.throws(() => normalizeResponses({ model: 'gpt-test', stream: true }, { compact: true }));
   assert.throws(() => normalizeResponses({ model: 'kimi-test' }));
   assert.throws(() => normalizeResponses({ model: 'gpt-test', reasoning: { effort: 'off' } }));
+  const nonGpt = normalizeResponses({ model: 'deepseek-flash', input: 'hi' }, { defaultEffort: 'high' });
+  assert.equal(nonGpt.body.model, 'deepseek-flash');
+  assert.equal(nonGpt.body.reasoning, undefined, 'gpt_default_effort must not be injected into non-GPT models');
   const sse = (events) => events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('');
   const tool = { type: 'function_call', call_id: 'call-1', name: 'weather', arguments: '{"city":"上海"}' };
   const terminal = { type: 'response.completed', response: { object: 'response', status: 'completed', output: [], usage: { input_tokens: 42 } } };

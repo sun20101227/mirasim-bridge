@@ -1,5 +1,9 @@
 # 变更记录
 
+## 0.9.10 — 2026-11-28（放开 `/v1/responses` 非 GPT 模型本地拦截）
+- 移除 `lib/responses.js` 中 `/v1/responses` 与 `/v1/responses/compact` 对 `gpt-` 前缀的本地硬拦截，允许 `deepseek-flash` 等非 GPT 模型按本地允许策略直接转发至上游。
+- `gpt_default_effort` 仅对 `gpt-*` 模型生效，不再误注入到非 GPT 模型的 Responses 请求中。
+
 ## 0.9.9 — 2026-11-28（默认关闭通过 sub2api 管理员密钥更新模型列表）
 - **新增 `sub2api.sync_models` 开关并默认关闭（`false`）**：`cmdRegister`、`accountHealthTick`、`cmdResume` 默认不再通过 sub2api 管理员密钥调用 `models/sync-upstream` 或 `PUT` 覆写 `credentials.model_mapping`，彻底避免桥接器定期把 sub2api 侧手动配置的模型列表（例如含 DeepSeek 的 OpenAI 账号）覆盖成仅剩 GPT。
 - **其余功能保持不变**：账号注册/更新（完整保留已有 `credentials.model_mapping`）、健康探测、自动 `PAUSE` / `RESUME` 调度、个人/空间额度备注同步与并发同步等全部照常工作。

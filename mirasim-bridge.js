@@ -32,7 +32,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.9';
+const VERSION = '0.9.10';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -3016,7 +3016,8 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   if (req.method === 'POST' && isResponses) {
     try {
       const original = JSON.parse(body.toString('utf8'));
-      gptEffortSource = original?.reasoning?.effort != null ? 'client' : Array.isArray(original?.input) && original.input.some(i => i?.type === 'configuration_update' && i.reasoning?.effort != null) ? 'history' : cfg.constraints.gpt_default_effort ? 'account_default' : 'upstream_default';
+      const isGptModel = typeof original?.model === 'string' && original.model.startsWith('gpt-');
+      gptEffortSource = original?.reasoning?.effort != null ? 'client' : Array.isArray(original?.input) && original.input.some(i => i?.type === 'configuration_update' && i.reasoning?.effort != null) ? 'history' : (isGptModel && cfg.constraints.gpt_default_effort) ? 'account_default' : 'upstream_default';
       const normalized = normalizeResponses(original, {
         compact: wirePath.endsWith('/compact'), allowed: (id) => isModelAllowed(id, cfg),
         defaultEffort: cfg.constraints.gpt_default_effort,
