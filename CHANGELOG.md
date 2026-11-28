@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.9.8 — 2026-11-28（适配按额度计费、个人/空间双账本分离与探测/日志治理）
+- **适配 Mirasim 按额度计费，彻底区分「个人额度」与「空间额度」**：
+  - `lib/quota.js`：`summarizeLimits()` 支持顶层纯额度结构（`balance`/`remaining`/`budget`/`used`）并输出 `ledger: 'personal'` 与 `personal` 摘要；`quotaNote()` 将 sub2api 账号备注明确拆分为 `【个人额度（Personal · /v1/limits）】`（含具体余额/总额/已用数值）与 `【空间额度（Space · /v2/machines）】` 两段，不再为无到期时间账号写入无意义的过期占位文案。
+  - `lib/space-credit.js` / `mirasim-bridge.js` / `lib/panel.js`：新增 `summarizeSpaceLedger()` 与节流的 `refreshSpaceCredit()`，在 `/__status`、账号列表与 sub2api 备注中透出每个账号的空间余额与当前付费方（`space` / `personal`）。
+  - `web/index.html` / `web/app.js`：概览拆分为「个人额度（Personal）」与「空间额度（Space）」两张独立卡片并展示具体额度数值；空间卡片支持从空间付费**切回个人额度**（`mode: 'personal'`）；去订阅制告警（移除 `membership_unknown` 误报，新增 `quota_exhausted` 并在空间付费生效时不误报个人耗尽；原套餐到期/自动窗口降级为参考项）。
+- **修复健康探测刷屏、404 诊断与多账号日志归属**：
+  - `lib/relay.js` / `mirasim-bridge.js`：`needsReauth()` 死凭证账号不再每 30 秒反复探测 `/v1/models`、`/auth/refresh`、`/v1/limits` 和 `/v2/machines`，改为每 30 分钟节流提示并通过 `checkCredentialReload()` 支持磁盘替换 `setting.json` 后自动恢复。
+  - `mirasim-bridge.js`：`429 credit_exhausted_shared` 按上游 `retry-after`（钳在 `60s~3600s`）进入 `probeCooldownUntil`，冷却期内不再每 30 秒狂探刷屏；真实请求成功、手动检测、切换空间付费来源或更新凭证时立即清零冷却。
+  - `mirasim-bridge.js`：`sub2apiRequest()` 保留并返回服务端 `json.message`；`cmdRegister()` 遇到带 `group_ids` 的 HTTP 404 时直接提示不存在或已删除的分组 ID；所有注册与 `ScheduleState` 的 `PAUSE`/`RESUME` 日志均携带 `[account]` 与 `account_id` 标识；登录失效时跳过 `sync-upstream` 不再误报网络拓扑错误。
+- **清理重复测试**：移除 `tests/space-credit.test.js` 中 5 个重复用例，并新增纯额度/双账本备注、reauth 抑制与热恢复、quota 探测冷却、`ScheduleState` 日志标签、404 分组提示及前端按额度告警回归测试。
+
 ## 0.9.7 — 2026-11-28（反代与 sub2api 模型目录修复、space 后端完善与重复清理）
 - **反代 `GET /v1/models` 自动降级 roster**：relay 后端请求上游 `/v1/models` 遇到 429（如 `credit_exhausted_shared`）或 5xx 时，自动回落到 `/v1/model-roster` 返回标准 `{ object: "list", data: [...] }`（响应头 `x-mirasim-catalog-source: roster`），且不误触全账号退避。修复 `replaceCatalogRows()` 在对象映射形态目录（`{ models: { ... } }`）下残留未过滤项的问题。
 - **修复 sub2api 自动模型列表同步不完整**：

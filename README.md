@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.7**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.8**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.8**：适配 Mirasim 按额度计费模型并彻底区分**个人额度（Personal · `/v1/limits`）**与**空间额度（Space · `/v2/machines`）**——支持纯额度响应、在概览/账号列表/sub2api 备注中分账展示具体余额与付费来源、支持一键在空间额度与个人额度间双向切换，并移除缺少旧订阅到期时间导致的误报告警；修复生产日志暴露的 30 秒死循环探测刷屏（`needsReauth` 死凭证自动停探且支持磁盘替换凭证热恢复、`429 credit_exhausted_shared` 严格遵守 `retry-after` 探测冷却）、`sub2apiRequest` 吞掉服务端错误信息（明确提示 404 不存在分组）、多账号 `ScheduleState` 调度日志缺少账号标识，以及 `sync-upstream` 在登录失效时误报拓扑错误。
 
 **0.9.7**：修复反代与 sub2api 的模型列表加载与自动同步问题——relay 后端 `GET /v1/models` 在上游 429/5xx 时自动降级 `/v1/model-roster`（不触发退避）；修复 sub2api Codex（OpenAI）账号回读校验失败、共享额度耗尽时健康循环跳过 `model_mapping` 同步，以及 `config.example.json` 残留旧 4 系列白名单的问题；修复 `backend: "space"` 的 `getCatalog()` 并发竞态/断连卡死、`probeUpstream`、面板门禁与 `[1m]` 模型启停，以及 `deploy-agent.py` 对 `space` 后端的升级就绪探测。
 

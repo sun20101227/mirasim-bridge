@@ -85,6 +85,96 @@ test('shared-quota refusal keeps the account reachable via roster and names the 
   assert.equal(ctx.lastProbeFailure.retry_after_sec, 3600);
   assert.ok(ctx.roster, 'roster cached even while /v1/models is refused');
   assert.equal(ctx.lastHealthy, false, 'a quota-exhausted account must not report healthy');
+  assert.ok(ctx.probeCooldownUntil > Date.now() + 3000 * 1000, 'quota refusal enters retry-after probe cooldown');
+
+  // Second health tick inside cooldown must NOT hammer /v1/models again.
+  const modelsCallsBefore = seen.filter((p) => p === '/v1/models').length;
+  await b.accountHealthTick({ key: 'main', cfg, ctx }, { tickCount: 2, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(seen.filter((p) => p === '/v1/models').length, modelsCallsBefore, 'health tick skips /v1/models during quota cooldown');
+  assert.equal(ctx.counters.probe_cooldown_skipped, 1);
+});
+
+test('dead refresh token suppresses 30s health probes and auto-recovers when setting.json is replaced', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-reauth-cooldown-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let refreshHits = 0, modelHits = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === '/auth/refresh') {
+      refreshHits++;
+      res.writeHead(401, { 'content-type': 'application/json' });
+      return res.end('{"error":"invalid_grant"}');
+    }
+    if (req.url === '/v1/device/session') return res.end('{"ticket":"t","expiresIn":600}');
+    if (req.url === '/v1/models') {
+      modelHits++;
+      return res.end('{"object":"list","data":[{"id":"claude-opus-5-5"}]}');
+    }
+    res.writeHead(404); res.end();
+  });
+  const origin = `http://127.0.0.1:${await listen(server)}`;
+  t.after(() => close(server));
+
+  const credFile = path.join(dir, 'setting.json');
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
+  cfg.quota.enabled = true; cfg.membership.enabled = true; cfg.keepalive.enabled = false;
+  fs.writeFileSync(cfg._config_path, JSON.stringify(cfg));
+  // Expired access token forces /auth/refresh.
+  fs.writeFileSync(credFile, JSON.stringify({ ...createCredential({ access: 'dead-access', refresh: 'dead-refresh' }), expired: new Date(Date.now() - 60000).toISOString() }));
+
+  const ctx = b.newAccountCtx('main');
+  await b.accountHealthTick({ key: 'dead', cfg, ctx }, { tickCount: 1, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(refreshHits, 1, 'initial tick discovers permanent 401 refresh failure');
+  assert.ok(b.getRelay(cfg).needsReauth(), 'relay marks account as needs_reauth');
+
+  // Subsequent ticks must not hammer /auth/refresh or /v1/models.
+  await b.accountHealthTick({ key: 'dead', cfg, ctx }, { tickCount: 2, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  await b.accountHealthTick({ key: 'dead', cfg, ctx }, { tickCount: 3, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(refreshHits, 1, 'subsequent ticks skip network refresh while reauth is pending');
+  assert.equal(ctx.counters.reauth_probe_skipped, 2);
+
+  // Replacing setting.json on disk automatically clears reauth and resumes probing.
+  fs.writeFileSync(credFile, JSON.stringify({ ...createCredential({ access: 'fresh-access', refresh: 'fresh-refresh' }), expired: new Date(Date.now() + 3600000).toISOString() }));
+  await b.accountHealthTick({ key: 'dead', cfg, ctx }, { tickCount: 4, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(b.getRelay(cfg).needsReauth(), null, 'replaced credential clears reauth');
+  assert.equal(modelHits, 1, 'fresh credential resumes normal health probe');
+});
+
+test('ScheduleState logs include account label and cmdRegister reports missing sub2api group on 404', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-reg-404-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'GET' && req.url.startsWith('/api/v1/admin/accounts?')) {
+      return res.end(JSON.stringify({ code: 0, data: { items: [{ id: 103, name: 'mira-broken', platform: 'anthropic', type: 'apikey', credentials: {} }], total: 1 } }));
+    }
+    if (req.method === 'POST' && req.url === '/api/v1/admin/accounts/103/schedulable') {
+      return res.end(JSON.stringify({ code: 0, data: {} }));
+    }
+    if (req.method === 'PUT' && req.url === '/api/v1/admin/accounts/103') {
+      res.writeHead(404);
+      return res.end(JSON.stringify({ code: 404, message: 'group not found' }));
+    }
+    res.writeHead(404); res.end(JSON.stringify({ code: 404, message: 'not found' }));
+  });
+  const origin = `http://127.0.0.1:${await listen(server)}`;
+  t.after(() => close(server));
+
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.sub2api = { ...cfg.sub2api, base_url: origin, admin_api_key: 'k', account_name: 'mira-broken', group_ids: [15], manage_existing_groups: true };
+
+  await assert.rejects(
+    b.cmdRegister(cfg, { flags: {} }, b.managedAccounts(cfg)[0], { tag: 'broken-acct' }),
+    (err) => err.message.includes('group not found') && err.message.includes('group_ids [15]'),
+  );
+
+  const sm = new b.ScheduleState(cfg, 103, '[broken-acct] (id=103)');
+  await sm.pause('测试暂停');
+  assert.ok(b.recentLogs(50).some((line) => line.includes('[broken-acct] (id=103) sub2api PAUSE 成功')));
 });
 
 test('panel falls back to roster ids when the catalog is refused, and flags withdrawn ids', async (t) => {

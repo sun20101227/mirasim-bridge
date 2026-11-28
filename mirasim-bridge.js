@@ -26,13 +26,13 @@ const { normalizeResponses, aggregateResponses } = require('./lib/responses');
 const { summarizeLimits, quotaNote, mergeQuotaNote } = require('./lib/quota');
 const { summarizeMembership } = require('./lib/membership');
 const { summarizeRoster, rosterIds, modelInfo } = require('./lib/roster');
-const { summarizeCredit, summarizeNodes, isNodeId } = require('./lib/space-credit');
+const { summarizeCredit, summarizeNodes, summarizeSpaceLedger, isNodeId } = require('./lib/space-credit');
 const { SpaceGateway } = require('./lib/space-gateway');
 const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.7';
+const VERSION = '0.9.8';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -1809,7 +1809,8 @@ async function sub2apiRequest(cfg, method, apiPath, body = null) {
     let json;
     try { json = JSON.parse(raw); } catch { throw new Error(`${method} ${apiPath} HTTP ${res.statusCode}: invalid JSON`); }
     if (!isPlainObject(json) || res.statusCode < 200 || res.statusCode >= 300 || json.code !== 0) {
-      throw new Error(`${method} ${apiPath} HTTP ${res.statusCode} code=${json?.code ?? '?'}`);
+      const msg = typeof json?.message === 'string' ? json.message.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
+      throw new Error(`${method} ${apiPath} HTTP ${res.statusCode} code=${json?.code ?? '?'}${msg ? ` (${msg})` : ''}`);
     }
     return json.data;
 }
@@ -1896,8 +1897,40 @@ async function syncAccountModels(cfg, id, { beforeWrite = async () => {}, accoun
   return { models, changed };
 }
 
+async function refreshSpaceCredit(cfg, ctx, { force = false } = {}) {
+  if (!usesRelayApi(cfg) || !cfg.quota.enabled || ctx.shuttingDown) return ctx.spaceCredit;
+  if (getRelay(cfg).needsReauth?.()) return ctx.spaceCredit;
+  if (ctx.spaceCreditFlight) return ctx.spaceCreditFlight;
+  if (!force && Date.now() < (ctx.nextSpaceCreditAt || 0)) return ctx.spaceCredit;
+  ctx.nextSpaceCreditAt = Date.now() + effectiveInterval(cfg, 'quota') * 1000;
+  ctx.spaceCreditFlight = (async () => {
+    try {
+      const seats = await fetchSpaceCredit(cfg, '/v2/machines/member-seats', { timeoutMs: 15000 });
+      if (seats.status !== 200) throw Error(`member-seats HTTP ${seats.status}`);
+      const nodes = summarizeNodes(JSON.parse(seats.body)).slice(0, 16);
+      const credits = await Promise.all(nodes.map(async (s) => {
+        try {
+          const r = await fetchSpaceCredit(cfg, '/v2/machines/' + s.node_id + '/credit', { timeoutMs: 15000 });
+          if (r.status !== 200) return { node_id: s.node_id, balance: null, error: `HTTP ${r.status}` };
+          return summarizeCredit(JSON.parse(r.body));
+        } catch (err) {
+          return { node_id: s.node_id, balance: null, error: err.message };
+        }
+      }));
+      const byNode = new Map(credits.map((c) => [c.node_id, c]));
+      const rows = nodes.map((s) => ({ ...s, credit: byNode.get(s.node_id) || null }));
+      ctx.spaceCredit = summarizeSpaceLedger(rows);
+    } catch {
+      ctx.spaceCredit = { ...(ctx.spaceCredit || {}), available: Boolean(ctx.spaceCredit?.available), stale: true, error: '空间额度查询失败' };
+    }
+    return ctx.spaceCredit;
+  })();
+  try { return await ctx.spaceCreditFlight; } finally { ctx.spaceCreditFlight = null; }
+}
+
 async function refreshQuota(cfg, ctx, { force = false } = {}) {
   if (!usesRelayApi(cfg) || !cfg.quota.enabled || ctx.shuttingDown) return;
+  if (getRelay(cfg).needsReauth?.()) return ctx.quota;
   if (!force && Date.now() < (ctx.nextQuotaAt || 0)) return;
   ctx.nextQuotaAt = Date.now() + effectiveInterval(cfg, 'quota') * 1000;
   let snapshot;
@@ -1913,7 +1946,11 @@ async function refreshQuota(cfg, ctx, { force = false } = {}) {
   if (cfg.quota.sync_notes && ctx.sm && !ctx.shuttingDown) {
     const a = await s2.getAccount(cfg, ctx.sm.accountId);
     if (a?.name !== cfg.sub2api.account_name || a?.platform !== 'anthropic' || a?.type !== 'apikey') throw Error('额度同步账号不匹配');
-    const notes = mergeQuotaNote(a.notes, quotaNote(snapshot || ctx.quota, { stale: ctx.quota.stale, membership: ctx.membership }));
+    const notes = mergeQuotaNote(a.notes, quotaNote(snapshot || ctx.quota, {
+      stale: ctx.quota.stale,
+      membership: ctx.membership,
+      spaceCredit: ctx.spaceCredit,
+    }));
     if (notes !== a.notes && !ctx.shuttingDown) await s2.updateAccount(cfg, a.id, { notes });
   }
   return ctx.quota;
@@ -1921,12 +1958,13 @@ async function refreshQuota(cfg, ctx, { force = false } = {}) {
 
 async function refreshMembership(cfg, ctx, { force = false } = {}) {
   if (!usesRelayApi(cfg) || !cfg.membership.enabled || ctx.shuttingDown) return ctx.membership;
+  if (getRelay(cfg).needsReauth?.()) return ctx.membership;
   if (ctx.membershipFlight) return ctx.membershipFlight;
   if (!force && Date.now() < (ctx.nextMembershipAt || 0)) return ctx.membership;
   ctx.nextMembershipAt = Date.now() + effectiveInterval(cfg, 'membership') * 1000;
   ctx.membershipFlight = (async () => {
     try { ctx.membership = summarizeMembership(await getRelay(cfg).profile({ signal: AbortSignal.timeout(15000) })); }
-    catch { ctx.membership = { ...(ctx.membership || {}), available: Boolean(ctx.membership?.available), stale: true, error: '会员状态查询失败' }; }
+    catch { ctx.membership = { ...(ctx.membership || {}), available: Boolean(ctx.membership?.available), stale: true, error: '账号方案查询失败' }; }
     return ctx.membership;
   })();
   try { return await ctx.membershipFlight; } finally { ctx.membershipFlight = null; }
@@ -2144,7 +2182,9 @@ function accountSummary(acct) {
       withdrawn: ctx.roster.withdrawn.length, cli_min_versions: ctx.roster.cli_min_versions } : null,
     roster_error: ctx.roster_error || null,
     last_probe_failure: ctx.lastProbeFailure || null,
+    probe_cooldown_sec_left: Math.max(0, Math.ceil(((ctx.probeCooldownUntil || 0) - Date.now()) / 1000)),
     quota: ctx.quota || { available: false, stale: true },
+    space_credit: ctx.spaceCredit || { available: false, stale: true },
     membership: ctx.membership || { available: false, stale: true },
     sub2api: {
       managed: Boolean(ctx.sm),
@@ -2179,9 +2219,10 @@ function accountSummary(acct) {
  * 否则会出现「temp 清了但 schedulable 没置回」而 desired 已乐观置 on，账号静默死在池外。
  */
 class ScheduleState {
-  constructor(cfg, accountId) {
+  constructor(cfg, accountId, label = '') {
     this.cfg = cfg;
     this.accountId = accountId;
+    this.label = label;
     this.desired = 'unknown';
     this.successCount = 0;
     this.failCount = 0;
@@ -2189,6 +2230,11 @@ class ScheduleState {
     this.resumeFailures = 0;
     this.nextResumeAt = 0;
     this.operations = Promise.resolve();
+  }
+
+  _prefix() {
+    if (this.label) return `${this.label} `;
+    return this.accountId ? `[id=${this.accountId}] ` : '';
   }
 
   _dwellOk() {
@@ -2213,10 +2259,10 @@ class ScheduleState {
       await s2.setSchedulable(this.cfg, this.accountId, false);
       this.desired = 'off';
       this.lastTransitionAt = Date.now();
-      log(`sub2api PAUSE 成功（${reason}）`);
+      log(`${this._prefix()}sub2api PAUSE 成功（${reason}）`);
       return true;
     } catch (err) {
-      warn(`sub2api PAUSE 失败：${err.message}`);
+      warn(`${this._prefix()}sub2api PAUSE 失败：${err.message}`);
       this.desired = 'unknown';
       return false;
     }
@@ -2237,19 +2283,19 @@ class ScheduleState {
       const table = [30, 60, 120, 300, 600];
       const wait = table[Math.min(this.resumeFailures - 1, table.length - 1)];
       this.nextResumeAt = Date.now() + wait * 1000;
-      warn(`sub2api RESUME 组合动作失败（${err.message}），${wait}s 后重试`);
+      warn(`${this._prefix()}sub2api RESUME 组合动作失败（${err.message}），${wait}s 后重试`);
       return false;
     }
     try {
       await s2.clearRateLimit(this.cfg, id);           // 4. 可选，失败只记日志
     } catch (err) {
-      log(`clear-rate-limit 失败（不影响）：${err.message}`);
+      log(`${this._prefix()}clear-rate-limit 失败（不影响）：${err.message}`);
     }
     this.desired = 'on';
     this.lastTransitionAt = Date.now();
     this.resumeFailures = 0;
     this.nextResumeAt = 0;
-    log(`sub2api RESUME 成功（${reason}）`);
+    log(`${this._prefix()}sub2api RESUME 成功（${reason}）`);
     return true;
   }
 
@@ -4067,6 +4113,20 @@ function createShutdownHandler(cfg, ctx, { server, registration, stopHealth, exi
   };
 }
 
+const REAUTH_WARN_INTERVAL_MS = 30 * 60 * 1000;
+
+function quotaProbeCooldownMs(failure) {
+  const sec = Number.isFinite(failure?.retry_after_sec) && failure.retry_after_sec > 0
+    ? Math.min(Math.max(failure.retry_after_sec, 60), 3600)
+    : 300;
+  return sec * 1000;
+}
+
+function relayReauthState(cfg) {
+  if (!usesRelayApi(cfg)) return null;
+  try { return getRelay(cfg).needsReauth?.() || null; } catch { return null; }
+}
+
 /** 一个账号的 sub2api 注册（主账号 + 可选 Codex 账号）。可重复调用：已注册的部分跳过。 */
 async function registerHubAccount(acct, args) {
   const { cfg, ctx } = acct;
@@ -4079,12 +4139,17 @@ async function registerHubAccount(acct, args) {
   if (!ctx.sm && !ctx.shuttingDown) {
     try {
       // 先 listen 再注册：sync-upstream 会打回桥接器，端口没开这步必失败
-      const reg = await cmdRegister(cfg, args);
+      const reg = await cmdRegister(cfg, args, mainAccount(cfg), { tag: acct.key });
       if (reg && reg.id) {
-        ctx.sm = new ScheduleState(cfg, reg.id);
+        ctx.sm = new ScheduleState(cfg, reg.id, `${tag} (id=${reg.id})`);
         ctx.reachable = Boolean(reg.reachable);
         log(`${tag} 调度状态机就绪 account_id=${reg.id}，desired=unknown（先探测，不预设）`);
-        if (!ctx.reachable) warn(`${tag} sub2api 够不着桥接器，账号将保持暂停——健康循环会定期重试 sync-upstream。`);
+        if (!ctx.reachable) {
+          const dead = Boolean(relayReauthState(cfg));
+          warn(dead
+            ? `${tag} 账号因 Mirasim 登录失效保持暂停——请在控制台重新登录后自动恢复。`
+            : `${tag} sub2api 够不着桥接器，账号将保持暂停——健康循环会定期重试 sync-upstream。`);
+        }
       }
     } catch (err) {
       warn(`${tag} sub2api 注册失败：${err.message}`);
@@ -4093,9 +4158,9 @@ async function registerHubAccount(acct, args) {
   }
   if (codexAccount && !ctx.codex.sm && !ctx.shuttingDown) {
     try {
-      const reg = await cmdRegister(cfg, args, codexAccount);
+      const reg = await cmdRegister(cfg, args, codexAccount, { tag: `${acct.key}:codex` });
       if (reg && reg.id) {
-        ctx.codex.sm = new ScheduleState(cfg, reg.id);
+        ctx.codex.sm = new ScheduleState(cfg, reg.id, `${tag} Codex (id=${reg.id})`);
         ctx.codex.reachable = Boolean(reg.reachable);
         log(`${tag} Codex 账号状态机就绪 account_id=${reg.id}（platform=openai）`);
       }
@@ -4125,6 +4190,14 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       preferPid: ctx.keepalive ? ctx.keepalive.pid : null, maxAgeMs: 0,
       strict: Boolean(ctx.keepalive),
     });
+    // Fresh credentials (re-login / manual replacement) clear any old probe cooldowns.
+    if (t?.relay && ctx.lastRelayEpoch !== undefined && ctx.lastRelayEpoch !== t.relay.epoch) {
+      ctx.probeCooldownUntil = 0;
+      ctx.reauthWarnedAt = 0;
+      ctx.lastProbeFailure = null;
+    }
+    if (t?.relay) ctx.lastRelayEpoch = t.relay.epoch;
+
     let forwardOk = false;
     // relay 后端：这个健康周期内刚有真实请求成功，就不再额外探测——少给 Mirasim 发合成请求
     const recentOk = cfg.backend === 'relay' && Date.now() - (ctx.lastUpstreamOkAt || 0) < cfg.health.interval_sec * 1000;
@@ -4137,8 +4210,41 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       && ctx.lastKnownForwardOk === true
       && lastActivity > 0
       && Date.now() - lastActivity < cfg.local_only.idle_liveness_sec * 1000;
+
+    // Dead refresh token: check if setting.json was replaced on disk; if still dead,
+    // stop hammering /auth/refresh every 30s and throttle the warning log.
+    let reauthBlocked = Boolean(t?.relay?.needsReauth?.());
+    if (reauthBlocked && t.relay.checkCredentialReload?.()) {
+      reauthBlocked = Boolean(t.relay.needsReauth?.());
+      if (!reauthBlocked) {
+        ctx.probeCooldownUntil = 0;
+        ctx.reauthWarnedAt = 0;
+        ctx.lastProbeFailure = null;
+        ctx.lastRelayEpoch = t.relay.epoch;
+        log(`${tag} 检测到新凭证文件，已重新启用健康探测`);
+      }
+    }
+
     if (recentOk) {
       forwardOk = true;
+      ctx.probeCooldownUntil = 0;
+      ctx.lastProbeFailure = null;
+    } else if (reauthBlocked) {
+      forwardOk = false;
+      ctx.lastKnownForwardOk = false;
+      ctx.counters.reauth_probe_skipped = (ctx.counters.reauth_probe_skipped || 0) + 1;
+      if (!ctx.reauthWarnedAt || Date.now() - ctx.reauthWarnedAt >= REAUTH_WARN_INTERVAL_MS) {
+        ctx.reauthWarnedAt = Date.now();
+        const reason = t.relay.needsReauth()?.reason || 'refresh_rejected';
+        warn(`${tag} 登录已失效（${reason}），已暂停自动探测，请在控制台重新登录或更新凭证`);
+      }
+    } else if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) {
+      // Respect upstream retry-after (e.g. 429 credit_exhausted_shared / 3600s) instead of
+      // hammering /v1/models and flooding logs every 30 seconds.
+      forwardOk = false;
+      ctx.lastKnownForwardOk = false;
+      ctx.counters.probe_cooldown_skipped = (ctx.counters.probe_cooldown_skipped || 0) + 1;
+      if (ctx.lastProbeFailure?.kind === 'quota') await fetchRoster(cfg, ctx);
     } else if (quiet) {
       forwardOk = ctx.lastKnownForwardOk;
       ctx.counters.idle_probe_skipped = (ctx.counters.idle_probe_skipped || 0) + 1;
@@ -4147,29 +4253,46 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       ctx.lastProbeAt = Date.now();
       forwardOk = probe.status === 200 && probe.modelCount > 0;
       ctx.lastKnownForwardOk = forwardOk;
-      if (!forwardOk && probe.failure) {
+      if (forwardOk) {
+        ctx.lastProbeFailure = null;
+        ctx.probeCooldownUntil = 0;
+        ctx.reauthWarnedAt = 0;
+      } else if (probe.failure) {
         // Quota exhaustion is an account-level fact, not a dead credential: keep
         // the account registered and say why, instead of a bare "probe failed".
         ctx.lastProbeFailure = probe.failure;
-        warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
-          + (probe.failure.retry_after_sec ? `，上游要求 ${probe.failure.retry_after_sec}s 后重试` : ''));
         if (probe.failure.kind === 'quota') {
+          const waitMs = quotaProbeCooldownMs(probe.failure);
+          ctx.probeCooldownUntil = Date.now() + waitMs;
+          warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
+            + (probe.failure.retry_after_sec ? `，上游要求 ${probe.failure.retry_after_sec}s 后重试` : '')
+            + `（已进入探测冷却 ${Math.round(waitMs / 1000)}s，期间不再每轮探测）`);
           // The roster still answers while inference is refused; it proves the
           // relay and credential are alive and supplies the routable model list.
           const roster = await fetchRoster(cfg, ctx);
           if (roster) {
             ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
-            log(`${tag} 共享额度耗尽，改用 /v1/model-roster 确认可达（${rosterIds(roster).length} 个可路由模型）`);
+            log(`${tag} 个人/共享额度耗尽，改用 /v1/model-roster 确认可达（${rosterIds(roster).length} 个可路由模型）`);
           }
+        } else {
+          warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
+            + (probe.failure.retry_after_sec ? `，上游要求 ${probe.failure.retry_after_sec}s 后重试` : ''));
         }
-      } else ctx.lastProbeFailure = null;
+      } else {
+        ctx.lastProbeFailure = null;
+        if (t.relay?.needsReauth?.()) {
+          ctx.reauthWarnedAt = Date.now();
+          warn(`${tag} 健康探测失败：${probe.error || '登录已失效'}（已暂停自动探测，直到重新登录或更新凭证）`);
+        } else {
+          warn(`${tag} 健康探测失败 HTTP ${probe.status} ${probe.error || ''}`);
+        }
+      }
       if (ctx.keepalive && t.is_keepalive && [401, 403].includes(probe.status)) ctx.keepalive.noteUpstreamAuthFail();
-      if (!forwardOk && !probe.failure) warn(`${tag} 健康探测失败 HTTP ${probe.status} ${probe.error || ''}`);
     } else {
       warn(`${tag} 健康探测：没有可用的 agent 会话`);
     }
 
-    // 反向可达性：只在还没通过时定期重试。共享额度耗尽但 /v1/model-roster 可用时，
+    // 反向可达性：只在还没通过时定期重试。额度耗尽但 /v1/model-roster 可用时，
     // 也同步 model_mapping（bridge 的 /v1/models 会自动降级到 roster），避免 sub2api 长期停在默认 12 个模型；
     // 账号仍因 forwardOk=false 保持暂停，不会被误恢复调度。
     const canSyncModels = forwardOk || Boolean(ctx.lastProbeFailure?.kind === 'quota' && ctx.roster && rosterIds(ctx.roster).length > 0);
@@ -4201,8 +4324,11 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
     }
 
     if (ctx.shuttingDown) return;
-    await refreshMembership(cfg, ctx);
-    try { await refreshQuota(cfg, ctx); } catch (err) { warn(`${tag} 额度备注同步失败：${err.message}`); }
+    if (!reauthBlocked && !t?.relay?.needsReauth?.()) {
+      await refreshMembership(cfg, ctx);
+      await refreshSpaceCredit(cfg, ctx);
+      try { await refreshQuota(cfg, ctx); } catch (err) { warn(`${tag} 额度备注同步失败：${err.message}`); }
+    }
     if (cfg.window_keeper.enabled) await runWindowKeeper(cfg, ctx);
     if (ctx.shuttingDown) return;
     const base = forwardOk && Date.now() >= ctx.backoffUntil && !ctx.hold;
@@ -4280,11 +4406,25 @@ async function cmdServe(cfg, args) {
   }
   if (usesRelayApi(cfg)) {
     for (const acct of hub.all()) {
-      const probe = await probeUpstream(resolveTarget(acct.cfg), '/v1/models', acct.cfg);
+      const target = resolveTarget(acct.cfg);
+      const probe = await probeUpstream(target, '/v1/models', acct.cfg);
       // 启动探测同时给 local_only 的静默期一个基线，避免刚起来就再探一次。
       acct.ctx.lastProbeAt = Date.now();
       acct.ctx.lastKnownForwardOk = probe.status === 200 && probe.modelCount > 0;
-      log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}，模型 ${probe.modelCount} 个`);
+      if (target?.relay) acct.ctx.lastRelayEpoch = target.relay.epoch;
+      if (probe.failure?.kind === 'quota') {
+        const waitMs = quotaProbeCooldownMs(probe.failure);
+        acct.ctx.lastProbeFailure = probe.failure;
+        acct.ctx.probeCooldownUntil = Date.now() + waitMs;
+        const roster = await fetchRoster(acct.cfg, acct.ctx);
+        log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}（${probe.failure.detail || 'quota'}，冷却 ${Math.round(waitMs / 1000)}s）`
+          + (roster ? `，roster 可路由模型 ${rosterIds(roster).length} 个` : ''));
+      } else if (target?.relay?.needsReauth?.()) {
+        acct.ctx.reauthWarnedAt = Date.now();
+        warn(`[${acct.key}] ${acct.cfg.backend} 初始探测失败：登录已失效（${target.relay.needsReauth()?.reason || 'refresh_rejected'}），已暂停自动探测，请在控制台重新登录`);
+      } else {
+        log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}，模型 ${probe.modelCount} 个`);
+      }
     }
   }
   if (ctx.shuttingDown) return;
@@ -4328,7 +4468,9 @@ async function cmdServe(cfg, args) {
   registration = registerAll();
   await registration;
   for (const acct of hub.all()) {
+    if (usesRelayApi(acct.cfg) && getRelay(acct.cfg).needsReauth?.()) continue;
     await refreshMembership(acct.cfg, acct.ctx);
+    await refreshSpaceCredit(acct.cfg, acct.ctx, { force: true });
     try { await refreshQuota(acct.cfg, acct.ctx, { force: true }); } catch (err) { warn(`[${acct.key}] 额度备注同步失败：${err.message}`); }
   }
 }
@@ -4356,8 +4498,9 @@ async function cmdGroups(cfg, args) {
  * register：幂等注册。按 name 查重 → 建或改 → **以 sync-upstream 收尾**。
  * 最后那步不能省：账号模型列表为空 → 调度时被 isModelSupportedByAccount 过滤 → 零流量（§2.3a）。
  */
-async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
+async function cmdRegister(cfg, args, account = mainAccount(cfg), { tag = '' } = {}) {
   const name = account.name;
+  const prefix = tag ? `[${tag}] ` : '';
   const baseUrl = bridgeBaseUrl(cfg);
   const groupIds = account.groupIds;
   // codex 账号的状态放在 state.json 的子键下，不覆盖主账号记录
@@ -4368,9 +4511,9 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
                  '先跑 `groups` 选一个填进 config.json（或加 --force 强行继续）。');
   }
 
-  log(`账号名 ${name} · base_url ${baseUrl} · group_ids [${groupIds}]`);
+  log(`${prefix}账号名 ${name} · base_url ${baseUrl} · group_ids [${groupIds}]`);
   if (!cfg.bridge_secret) {
-    warn('bridge_secret 为空：同机任何进程都能白嫖这个端点（§8）。生产务必设置。');
+    warn(`${prefix}bridge_secret 为空：同机任何进程都能白嫖这个端点（§8）。生产务必设置。`);
   }
 
   // --- 拓扑预检（DESIGN.md §3）---
@@ -4382,7 +4525,7 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
   const s2IsRemote = s2Host && !['127.0.0.1', 'localhost', '::1'].includes(s2Host);
   const baseIsLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])/.test(baseUrl);
   if (s2IsRemote && baseIsLoopback) {
-    warn('管理地址使用域名，注册地址使用回环：仅凭域名无法判断是否同机。账号保持暂停，等待 sync-upstream 验证可达性。');
+    warn(`${prefix}管理地址使用域名，注册地址使用回环：仅凭域名无法判断是否同机。账号保持暂停，等待 sync-upstream 验证可达性。`);
   }
 
   const existing = await s2.findAccountByName(cfg, name, account.platform);
@@ -4391,17 +4534,24 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
   if (existing) {
     id = existing.id;
     await s2.setSchedulable(cfg, id, false);
-    log(`已存在账号 id=${id}，执行更新`);
+    log(`${prefix}已存在账号 id=${id}，执行更新`);
     const patch = {
       credentials: { ...(existing.credentials || {}), api_key: cfg.bridge_secret || 'no-auth', base_url: baseUrl },
       concurrency: upstreamConcurrency(cfg),
       priority: cfg.sub2api.priority,
     };
     if (groupIds.length && cfg.sub2api.manage_existing_groups) patch.group_ids = groupIds;
-    await s2.updateAccount(cfg, id, patch);
-    log('账号已更新');
+    try {
+      await s2.updateAccount(cfg, id, patch);
+    } catch (err) {
+      if (patch.group_ids && /HTTP 404/.test(err.message)) {
+        throw new Error(`${err.message} — group_ids [${groupIds}] 可能包含 sub2api 中不存在或已删除的分组，请运行 groups 核对并修正配置`);
+      }
+      throw err;
+    }
+    log(`${prefix}账号已更新`);
   } else {
-    log('账号不存在，创建');
+    log(`${prefix}账号不存在，创建`);
     const created = await s2.createAccount(cfg, {
       name,
       platform: account.platform,
@@ -4420,8 +4570,17 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
     if (!id) throw new Error('建号响应缺少 id');
     remember({ account_id: id, account_name: name, base_url: baseUrl });
     await s2.setSchedulable(cfg, id, false);
-    if (groupIds.length) await s2.updateAccount(cfg, id, { group_ids: groupIds });
-    log(`账号已创建 id=${id}`);
+    if (groupIds.length) {
+      try {
+        await s2.updateAccount(cfg, id, { group_ids: groupIds });
+      } catch (err) {
+        if (/HTTP 404/.test(err.message)) {
+          throw new Error(`${err.message} — group_ids [${groupIds}] 可能包含 sub2api 中不存在或已删除的分组，请运行 groups 核对并修正配置`);
+        }
+        throw err;
+      }
+    }
+    log(`${prefix}账号已创建 id=${id}`);
   }
 
   remember({ account_id: id, account_name: name, base_url: baseUrl });
@@ -4431,28 +4590,38 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg)) {
   // 这一步同时是**唯一一个从 sub2api 那侧出发、能证明它够得着桥接器的检查**：
   // sync-upstream 会让 sub2api 去打 base_url。成功 = 反向可达，失败 = 账号必须保持暂停，
   // 否则它会带着一个连不通的 base_url 待在池子里，把真实用户流量变成 5xx。
-  log('同步上游模型列表（sync-upstream，同时验证 sub2api → 桥接器 反向可达）…');
+  const reauthState = relayReauthState(cfg);
   let reachable = false;
-  try {
-    const { models: list } = await syncAccountModels(cfg, id, { account });
-    log(`模型列表 ${list.length} 个：${list.map((m) => m.model_id || m.id || m).slice(0, 12).join(', ')}`);
-    if (list.length) {
-      reachable = true;
-    } else {
-      warn('模型列表为空——账号会进池但拿不到任何流量。');
+  if (reauthState) {
+    warn(`${prefix}跳过 sync-upstream：当前账号 Mirasim 登录已失效（${reauthState.reason || 'refresh_rejected'}），请先重新登录。`);
+  } else {
+    log(`${prefix}同步上游模型列表（sync-upstream，同时验证 sub2api → 桥接器 反向可达）…`);
+    try {
+      const { models: list } = await syncAccountModels(cfg, id, { account });
+      log(`${prefix}模型列表 ${list.length} 个：${list.map((m) => m.model_id || m.id || m).slice(0, 12).join(', ')}`);
+      if (list.length) {
+        reachable = true;
+      } else {
+        warn(`${prefix}模型列表为空——账号会进池但拿不到任何流量。`);
+      }
+    } catch (err) {
+      warn(`${prefix}sync-upstream 失败：${err.message}`);
+      const deadNow = relayReauthState(cfg);
+      if (deadNow) {
+        warn(`${prefix}原因：当前账号 Mirasim 登录已失效（${deadNow.reason || 'refresh_rejected'}），需重新登录（非网络拓扑问题）。`);
+      } else {
+        warn(`${prefix}说明 sub2api 够不着桥接器（拓扑不对，或桥接器没在 listen），或上游暂时拒绝返回目录。`);
+      }
     }
-  } catch (err) {
-    warn(`sync-upstream 失败：${err.message}`);
-    warn('说明 sub2api 够不着桥接器（拓扑不对，或桥接器没在 listen）。');
   }
 
   if (!reachable) {
     // 新建的账号默认就是 schedulable=true，必须立刻按住，别让它进池
     try {
       await s2.setSchedulable(cfg, id, false);
-      warn('已把账号置为不可调度，避免它带着不可达的 base_url 接流量。');
+      warn(`${prefix}已把账号置为不可调度，避免异常账号进入调度池。`);
     } catch (err) {
-      warn(`⚠️ 连暂停都失败了（${err.message}）——请手动把账号 ${id} 停掉。`);
+      warn(`${prefix}⚠️ 连暂停都失败了（${err.message}）——请手动把账号 ${id} 停掉。`);
     }
   }
 
@@ -4865,8 +5034,8 @@ module.exports = { recentLogs, latencySummary, bumpHistory, recordLatency, bridg
   targetCache, invalidateTarget, createBridgeServer, mergedHeaders, readStreamText,
   requestUpstream, ScheduleState, s2, cmdRegister, cmdDoctor, loadState, saveState,
    modelFamily, isModelAllowed, catalogRows, replaceCatalogRows, summarizeModelResponse, diagnosticTarget, diagnosticRequest,
-  getDiagnosticCatalog, checkDiagnosticModel, cmdModels, cmdTest, getRelay, relaySettingPath, probeUpstream, createShutdownHandler, syncAccountModels, refreshQuota, refreshMembership, runWindowKeeper, sanitizeMessagesRequest,
+  getDiagnosticCatalog, checkDiagnosticModel, cmdModels, cmdTest, getRelay, relaySettingPath, probeUpstream, createShutdownHandler, syncAccountModels, refreshQuota, refreshSpaceCredit, refreshMembership, runWindowKeeper, sanitizeMessagesRequest,
   fetchRoster, classifyUpstreamFailure, summarizeRoster, rosterIds, modelInfo, bareModelId,
   getSpaceGateway, usesRelayApi, spaceSessionKey, rememberSpaceSession, validateSpaceConfig, SPACE_AGENT_BASELINE_TOKENS,
   effectiveConcurrency, effectiveInterval, upstreamConcurrency, validateLocalOnly,
-  summarizeCredit, summarizeNodes, isNodeId, fetchSpaceCredit, spaceCreditPath, setSpacePool, SPACE_POOLS };
+  summarizeCredit, summarizeNodes, summarizeSpaceLedger, isNodeId, fetchSpaceCredit, spaceCreditPath, setSpacePool, SPACE_POOLS };

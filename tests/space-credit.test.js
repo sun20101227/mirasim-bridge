@@ -229,15 +229,6 @@ test('the space-backend card is inert on any other backend', async (t) => {
   assert.equal(out.backend, 'relay');
 });
 
-test('the space-backend card is inert on any other backend', async (t) => {
-  const dir = tmp(t, 'mira-space-backend-off-'); const { origin } = await creditRelay(t);
-  const cfg = relayCfg(dir, origin);   // backend: relay
-  const panel = createPanel(cfg, b.newAccountCtx('main')); t.after(() => panel.close());
-  const out = await panel.call('space-backend', {});
-  assert.equal(out.enabled, false);
-  assert.equal(out.backend, 'relay');
-});
-
 test('/v2 requests carry only the access token, like the official client', async (t) => {
   // server-main.cjs ugn(): authorization + content-type, nothing else. An extra
   // x-mirasim-* header is data the official client never sends.
@@ -260,10 +251,8 @@ test('only mode and prefer may be written, and only with explicit confirmation',
   const ctx = b.newAccountCtx('main');
   const server = b.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2), base = `http://127.0.0.1:${await listen(server)}`;
   t.after(() => close(server));
-  const put = (p, body) => fetch(base + p, { method: 'PUT', headers: { 'x-api-key': 'secret', 'content-type': 'application/json' }, body });
 
   // The relay client refuses every other /v2 write, keeping transfers unexposed.
-  const { RelayClient } = require('../lib/relay');
   const relay = b.getRelay(cfg);
   await assert.rejects(relay.request({ path: '/v2/machines/space-316be/credit/transfers', method: 'PUT', body: Buffer.from('{}') }),
     /Unsupported direct relay route/);
@@ -307,76 +296,7 @@ test('listing spaces includes each node balance, and one failure does not hide t
   assert.equal(byId['space-316be'].space_funded, true);
   assert.equal(byId['pc-e084757168ba43fb1aac'].balance, null, 'the failing node reports null, not a fake 0');
   assert.match(byId['pc-e084757168ba43fb1aac'].error, /500/);
-});
-
-test('/v2 requests carry only the access token, like the official client', async (t) => {
-  // server-main.cjs ugn(): authorization + content-type, nothing else. An extra
-  // x-mirasim-* header is data the official client never sends.
-  const dir = tmp(t, 'mira-space-headers-'); const { origin, seen } = await creditRelay(t);
-  const cfg = relayCfg(dir, origin);
-  const ctx = b.newAccountCtx('main');
-  const server = b.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2), base = `http://127.0.0.1:${await listen(server)}`;
-  t.after(() => close(server));
-  await (await fetch(base + '/v2/machines/space-316be/credit', { headers: { 'x-api-key': 'secret' } })).text();
-  const call = seen.filter((s) => s.url === '/v2/machines/space-316be/credit').pop();
-  assert.ok(call, 'reached the relay');
-  const mirasimHeaders = Object.keys(call.headers).filter((k) => k.startsWith('x-mirasim-'));
-  assert.deepEqual(mirasimHeaders, [], 'no x-mirasim-* headers on /v2');
-  assert.match(String(call.headers.authorization), /^Bearer /);
-});
-
-test('only mode and prefer may be written, and only with explicit confirmation', async (t) => {
-  const dir = tmp(t, 'mira-space-pool-'); const { origin } = await creditRelay(t);
-  const cfg = relayCfg(dir, origin);
-  const ctx = b.newAccountCtx('main');
-  const server = b.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2), base = `http://127.0.0.1:${await listen(server)}`;
-  t.after(() => close(server));
-  const put = (p, body) => fetch(base + p, { method: 'PUT', headers: { 'x-api-key': 'secret', 'content-type': 'application/json' }, body });
-
-  // The relay client refuses every other /v2 write, keeping transfers unexposed.
-  const { RelayClient } = require('../lib/relay');
-  const relay = b.getRelay(cfg);
-  await assert.rejects(relay.request({ path: '/v2/machines/space-316be/credit/transfers', method: 'PUT', body: Buffer.from('{}') }),
-    /Unsupported direct relay route/);
-  await assert.rejects(relay.request({ path: '/v2/machines/space-316be/credit/caps', method: 'PUT', body: Buffer.from('{}') }),
-    /Unsupported direct relay route/);
-
-  // setSpacePool validates before it ever reaches the network.
-  await assert.rejects(b.setSpacePool(cfg, '../etc/passwd', { mode: 'space' }), /节点 ID 无效/);
-  await assert.rejects(b.setSpacePool(cfg, 'space-316be', { mode: 'free' }), /mode 只能是/);
-  await assert.rejects(b.setSpacePool(cfg, 'space-316be', {}), /需要 mode 或 prefer/);
-});
-
-test('panel requires confirm before switching the paying pool', async (t) => {
-  const dir = tmp(t, 'mira-space-confirm-'); const { origin } = await creditRelay(t);
-  const cfg = relayCfg(dir, origin);
-  const ctx = b.newAccountCtx('main');
-  const panel = createPanel(cfg, ctx); t.after(() => panel.close());
-  await assert.rejects(panel.call('space-pool', { node: 'space-316be', mode: 'space' }), /显式确认/);
-  await assert.rejects(panel.call('space-pool', { node: '../x', mode: 'space', confirm: true }), /节点 ID 无效/);
-  await assert.rejects(panel.call('space-pool', { node: 'space-316be', mode: 'nope', confirm: true }), /mode/);
-});
-
-test('listing spaces includes each node balance, and one failure does not hide the list', async (t) => {
-  const dir = tmp(t, 'mira-space-list-');
-  const server = http.createServer((req, res) => {
-    req.resume();
-    if (req.url === '/auth/refresh') return res.end(JSON.stringify({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600 }));
-    if (req.url === '/v1/device/session') return res.end('{"ticket":"t","expiresIn":600}');
-    if (req.url === '/v2/machines/member-seats') return res.end(JSON.stringify(SEATS));
-    if (req.url === '/v2/machines/space-316be/credit') return res.end(JSON.stringify(FUNDED));
-    res.writeHead(500); res.end('{"error":"boom"}');   // the other node fails
-  });
-  const origin = `http://127.0.0.1:${await listen(server)}`; t.after(() => close(server));
-  const cfg = relayCfg(dir, origin);
-  const ctx = b.newAccountCtx('main');
-  const panel = createPanel(cfg, ctx); t.after(() => panel.close());
-  const out = await panel.call('space-credit', {});
-  assert.equal(out.spaces.length, 2, 'both nodes are listed');
-  const byId = Object.fromEntries(out.spaces.map((s) => [s.node_id, s.credit]));
-  assert.equal(byId['space-316be'].balance, 1182);
-  assert.equal(byId['space-316be'].space_funded, true);
-  assert.equal(byId['pc-e084757168ba43fb1aac'].balance, null, 'the failing node reports null, not a fake 0');
-  assert.match(byId['pc-e084757168ba43fb1aac'].error, /500/);
+  assert.equal(ctx.spaceCredit.active_payer, 'space');
+  assert.equal(ctx.spaceCredit.total_balance, 1182);
 });
 

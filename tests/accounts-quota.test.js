@@ -164,6 +164,34 @@ test('quota parser accepts percentage-only windows and preserves plan/status met
   assert.match(quotaNote(snapshot), /剩余 33.7%/);
 });
 
+test('quota parser supports credit-only personal payloads and quotaNote separates personal vs space ledgers', () => {
+  const snapshot = summarizeLimits({ balance: 320.5, budget: 1000, used: 679.5 }, Date.parse('2026-11-28T06:00:00Z'));
+  assert.equal(snapshot.ledger, 'personal');
+  assert.equal(snapshot.available, true);
+  assert.equal(snapshot.account_exhausted, false);
+  assert.equal(snapshot.personal.remaining, 320.5);
+  assert.equal(snapshot.personal.budget, 1000);
+  assert.equal(snapshot.personal.remaining_percent, 32.1);
+
+  const spaceLedger = b.summarizeSpaceLedger([
+    { node_id: 'space-316be', name: 'TeamSpace', kind: 'managed', owner: true,
+      credit: { node_id: 'space-316be', balance: 1182, funded: 1250, used: 68, mode: 'space', payer: 'space', space_funded: true } },
+    { node_id: 'pc-empty', name: 'DESKTOP', kind: 'attached', owner: true,
+      credit: { node_id: 'pc-empty', balance: 0, funded: 0, used: 0, mode: 'space', payer: 'personal', space_funded: false, empty_reason: 'space_empty' } },
+  ], Date.parse('2026-11-28T06:00:00Z'));
+  assert.equal(spaceLedger.active_payer, 'space');
+  assert.equal(spaceLedger.total_balance, 1182);
+  assert.equal(spaceLedger.funded_count, 1);
+
+  const note = quotaNote(snapshot, { membership: { available: true, stale: false, plan: 'plus', expires_at: null }, spaceCredit: spaceLedger });
+  assert.match(note, /【个人额度（Personal · \/v1\/limits）】/);
+  assert.match(note, /320\.5\/1000 上游单位/);
+  assert.match(note, /【空间额度（Space · \/v2\/machines）】/);
+  assert.match(note, /TeamSpace \(space-316be\): 剩余 1182\/1250/);
+  assert.match(note, /账号方案: plus/);
+  assert.ok(!note.includes('上游未提供到期时间'), 'credit-based accounts without expiry should not emit noisy expiry text');
+});
+
 test('quota sync only updates owned notes, throttles, preserves user text, never touches local billing limits', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-quota-test-'));
   const file = path.join(dir, 'setting.json');

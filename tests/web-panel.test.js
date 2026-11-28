@@ -416,3 +416,16 @@ test('anonymous report uses an explicit field list and excludes credentials, lab
   assert.ok(!JSON.stringify(report).includes('@example.com'));
   assert.equal(p.calls.length,0);
 });
+
+test('credit-based accountFlags ignores missing subscription expiry and distinguishes personal exhaustion vs active space payer', () => {
+  const p = page(() => ({}));
+  // Account with credit-based quota and no membership/expiry should have zero flags.
+  const cleanFlags = p.run(`accountFlags({target:'main',account:'a',summary:{membership:{available:false,stale:true},quota:{available:true,stale:false,account_exhausted:false,windows:[{name:'personal',remaining:500,budget:1000,remaining_percent:50}]}}})`);
+  assert.deepEqual([...cleanFlags], []);
+  // Account with exhausted personal quota and no space payer flags quota_exhausted.
+  const exhaustedFlags = p.run(`accountFlags({target:'main',account:'b',summary:{quota:{available:true,stale:false,account_exhausted:true,windows:[{name:'30d',remaining:0,budget:100,remaining_percent:0}]}}})`);
+  assert.deepEqual([...exhaustedFlags], ['quota_exhausted']);
+  // Account with exhausted personal quota BUT active funded space payer is NOT flagged as exhausted.
+  const spacePayingFlags = p.run(`accountFlags({target:'main',account:'c',summary:{quota:{available:true,stale:false,account_exhausted:true,windows:[{name:'30d',remaining:0,budget:100,remaining_percent:0}]},space_credit:{available:true,stale:false,active_payer:'space',total_balance:1182}}})`);
+  assert.deepEqual([...spacePayingFlags], []);
+});

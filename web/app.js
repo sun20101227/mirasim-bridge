@@ -26,24 +26,39 @@ let groupsReadAt = 0, groupsFlight = null;
 let fleetLoadedAt = null, batchCheck = null;
 let usageData = null, usageFor = '';
 const PRICE_FIELDS = { input: 'price-input', output: 'price-output', cache_read: 'price-cache-read', cache_write: 'price-cache-write' };
-const FLAG_LABELS = { unavailable: '状态读取失败', expired: '会员已到期', expiring: '会员三天内到期', low_quota: '账号额度不超过 10%',
-  cooldown: '上游退避中', unreachable: 'sub2 反向未通', upstream: '上游未就绪', membership_unknown: '会员状态未知',
+const FLAG_LABELS = { unavailable: '状态读取失败', quota_exhausted: '个人额度已耗尽', low_quota: '个人额度不超过 10%',
+  expired: '历史套餐已到期', expiring: '历史套餐三天内到期',
+  cooldown: '上游退避中', unreachable: 'sub2 反向未通', upstream: '上游未就绪',
   reauth: '登录失效，需要重新登录' };
+function personalRemainingPct(q) {
+  if (!q?.available || q.stale || q.unmetered) return null;
+  const global = (q.windows || []).filter(w => !w.model_scoped && typeof w.remaining_percent === 'number' && Number.isFinite(w.remaining_percent));
+  if (!global.length) return null;
+  return Math.min(...global.map(w => w.remaining_percent));
+}
+function spaceIsPaying(sc) {
+  return Boolean(sc?.available && !sc.stale && sc.active_payer === 'space' && Number(sc.total_balance) > 0);
+}
 function accountFlags(row, now = Date.now()) {
   if (row.error) return ['unavailable'];
-  const a = row.summary || {}, m = a.membership, q = a.quota, flags = [];
+  const a = row.summary || {}, m = a.membership, q = a.quota, sc = a.space_credit, flags = [];
   // A dead refresh token outranks every other diagnosis: no amount of waiting,
   // quota or reachability work will help until the account signs in again.
   if (a.needs_reauth || a.relay?.needs_reauth) flags.push('reauth');
+  // Credit-based billing: personal quota exhaustion / low remaining is primary;
+  // missing subscription expiry is normal and must not raise a warning.
+  const spacePaying = spaceIsPaying(sc);
+  const pct = personalRemainingPct(q);
+  const personalExhausted = Boolean((q?.available && !q.stale && !q.unmetered && q.account_exhausted) || a.last_probe_failure?.kind === 'quota');
+  if (personalExhausted && !spacePaying) flags.push('quota_exhausted');
+  else if (pct !== null && pct <= 10 && !spacePaying) flags.push('low_quota');
   if (m?.available && !m.stale) {
     const expiry = Date.parse(m.expires_at);
     if (Number.isFinite(expiry)) { if (expiry <= now) flags.push('expired'); else if (expiry - now <= 3 * 86400000) flags.push('expiring'); }
-  } else flags.push('membership_unknown');
-  if (q?.available && !q.stale && !q.unmetered && (q.windows || []).some(w => !w.model_scoped
-    && typeof w.remaining_percent === 'number' && Number.isFinite(w.remaining_percent) && w.remaining_percent <= 10)) flags.push('low_quota');
+  }
   if (a.backoff_sec_left > 0) flags.push('cooldown');
   if (a.sub2api?.managed && !a.sub2api.reachable) flags.push('unreachable');
-  if (a.relay && !a.relay.ready) flags.push('upstream');
+  if (a.relay && !a.relay.ready && !flags.includes('reauth') && !flags.includes('quota_exhausted')) flags.push('upstream');
   return flags;
 }
 function filterAccounts(rows, query = '', filter = 'all', order = 'default') {
@@ -52,9 +67,19 @@ function filterAccounts(rows, query = '', filter = 'all', order = 'default') {
     const a = r.summary || {}, flags = accountFlags(r);
     const text = [r.target, r.account, a.account_name, a.membership?.plan, ...(a.group_ids || [])].join(' ').toLocaleLowerCase();
     return (!wanted || text.includes(wanted)) && (filter === 'all' || !filter || filter === 'issues' && flags.length > 0
-      || filter === 'paused' && (a.hold || a.sub2api?.schedulable === 'off') || flags.includes(filter));
+      || filter === 'paused' && (a.hold || a.sub2api?.schedulable === 'off')
+      || filter === 'space_funded' && Boolean(a.space_credit?.available && !a.space_credit.stale && Number(a.space_credit.total_balance) > 0)
+      || flags.includes(filter));
   });
   if (order === 'name') result.sort((a,b) => label(a).localeCompare(label(b)));
+  if (order === 'quota') result.sort((a,b) => {
+    const score = r => {
+      if (r.error) return -2;
+      const pct = personalRemainingPct(r.summary?.quota);
+      return pct === null ? -1 : pct;
+    };
+    return score(b) - score(a) || label(a).localeCompare(label(b));
+  });
   if (order === 'expiry') result.sort((a,b) => {
     const expiry = r => r.error || r.summary.membership?.stale ? Infinity : (Date.parse(r.summary.membership?.expires_at) || Infinity);
     return expiry(a) - expiry(b) || label(a).localeCompare(label(b));
@@ -369,17 +394,23 @@ async function connectionStatus() {
   renderConnection();
 }
 function quotaLevel(pct) { return pct == null ? '' : pct < 10 ? 'bad' : pct < 30 ? 'warn' : 'ok'; }
+function fmtUnits(v) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  const rounded = Math.round(v * 100) / 100;
+  return rounded.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
 function membershipLabel(m) {
-  if (!m?.available || m.stale) return ['会员状态待查询', 'warn'];
+  if (!m?.available || m.stale) return ['账号方案待查询', ''];
   const expiry = Date.parse(m.expires_at);
-  return !Number.isFinite(expiry) ? [`${m.plan} · 未提供到期时间`, ''] : expiry <= Date.now()
+  return !Number.isFinite(expiry) ? [`${m.plan} · 未提供到期时间（按额度计费）`, ''] : expiry <= Date.now()
     ? [`${m.plan} · 已到期`, 'bad'] : [`${m.plan} · ${relative(expiry)}到期`, expiry - Date.now() < 3 * 86400000 ? 'warn' : 'ok'];
 }
 function renderMembership(m) {
   const [text, tone] = membershipLabel(m), box = $('membership');
   renderChanged(box, [identity(), m, text], () => {
   box.replaceChildren(node('strong', text)); box.dataset.tone = tone;
-  if (m?.expires_at) box.append(node('span', `到期时间：${new Date(m.expires_at).toLocaleString()}${m.stale ? '（历史值）' : ''}`));
+  if (m?.expires_at) box.append(node('span', `历史到期字段：${new Date(m.expires_at).toLocaleString()}${m.stale ? '（历史值）' : ''}`));
+  else if (m?.available && !m.stale) box.append(node('span', 'Mirasim 已按个人额度 / 空间额度扣费，无固定到期时间属正常情况。'));
   if (m?.observed_at) box.append(node('span', `查询于 ${new Date(m.observed_at).toLocaleString()}`));
   });
 }
@@ -428,14 +459,34 @@ async function keeperCard() {
       node('div', `${a.model} · ${(a.windows || []).join(' / ')}`), pill(KEEPER_REASONS[a.outcome] || a.outcome, a.outcome === 'confirmed' ? 'ok' : 'warn')); return line;
   })));
 }
-function quotaMini(quota) {
+function quotaMini(quota, spaceCredit) {
   const box = node('div', '', 'quota-mini');
-  if (!quota || !quota.available || quota.stale) { box.append(node('span', quota?.stale ? '额度已过期' : '额度未知', 'hint')); return box; }
-  if (quota.unmetered) { box.append(node('span', '不计量', 'hint')); return box; }
-  for (const w of (quota.windows || []).filter((w) => !w.model_scoped).slice(0, 2)) {
-    const line = node('div', '', 'mini-line'); line.dataset.level = quotaLevel(w.remaining_percent);
-    line.append(node('span', w.name), node('b', w.remaining_percent == null ? '?' : `${w.remaining_percent}%`));
-    const meter = node('div', '', 'meter'), fill = document.createElement('i'); fill.style.width = Math.max(0, Math.min(100, w.remaining_percent ?? 0)) + '%'; meter.append(fill); line.append(meter);
+  if (!quota || !quota.available || quota.stale) {
+    box.append(node('span', quota?.stale ? '个人额度已过期' : '个人额度未知', 'hint'));
+  } else if (quota.unmetered) {
+    box.append(node('span', '个人：不计量', 'hint'));
+  } else {
+    for (const w of (quota.windows || []).filter((w) => !w.model_scoped).slice(0, 2)) {
+      const line = node('div', '', 'mini-line'); line.dataset.level = quotaLevel(w.remaining_percent);
+      const labelText = w.name === 'personal' ? '个人' : `个人 ${w.name}`;
+      const valText = w.remaining_percent == null
+        ? (w.remaining != null ? `余 ${fmtUnits(w.remaining)}` : '?')
+        : (w.remaining != null && w.budget != null ? `${fmtUnits(w.remaining)}/${fmtUnits(w.budget)} (${w.remaining_percent}%)` : `${w.remaining_percent}%`);
+      line.append(node('span', labelText), node('b', valText));
+      const meter = node('div', '', 'meter'), fill = document.createElement('i'); fill.style.width = Math.max(0, Math.min(100, w.remaining_percent ?? 0)) + '%'; meter.append(fill); line.append(meter);
+      box.append(line);
+    }
+  }
+  if (spaceCredit?.available && !spaceCredit.stale) {
+    const line = node('div', '', 'mini-line');
+    line.dataset.level = spaceCredit.active_payer === 'space' && Number(spaceCredit.total_balance) > 0 ? 'ok' : '';
+    const bal = Number(spaceCredit.total_balance || 0);
+    const spaceText = !spaceCredit.space_count
+      ? '无空间'
+      : bal > 0
+        ? `余 ${fmtUnits(bal)}${spaceCredit.active_payer === 'space' ? ' · 付费中' : ''}`
+        : '未充值';
+    line.append(node('span', '空间'), node('b', spaceText));
     box.append(line);
   }
   return box;
@@ -448,7 +499,7 @@ async function fleet() {
   const rows = (await Promise.all(targets.map(async (t) => {
     try {
       const s = await api('status', { account: 'main' }, t.name);
-      const list = Array.isArray(s.accounts) && s.accounts.length ? s.accounts : [{ key: 'main', account_name: '?', sub2api: s.sub2api, quota: s.quota, inflight: s.inflight, counters: s.counters, hold: s.hold }];
+      const list = Array.isArray(s.accounts) && s.accounts.length ? s.accounts : [{ key: 'main', account_name: '?', sub2api: s.sub2api, quota: s.quota, space_credit: s.space_credit, inflight: s.inflight, counters: s.counters, hold: s.hold }];
       return list.map((a) => ({ target: t.name, account: a.key, version: s.version, hosting: Boolean(s.hosting), summary: a }));
     } catch (e) {
       const previous = fleetRows.filter(r => r.target === t.name);
@@ -468,27 +519,33 @@ async function fleet() {
       row.addEventListener('click', guarded(async () => { await selectAccount({ target: r.target, account: r.account }); }));
     }
     const row = fleetNodes.get(id); row.classList.toggle('current', sameAccount(r));
-    renderChanged(row, [a, r.error, membershipLabel(a.membership)], () => {
+    renderChanged(row, [a, r.error], () => {
     const name = node('div', '', 'fleet-name'); name.append(node('b', label(r)), node('span', a.account_name ? `sub2: ${a.account_name}` : r.error || '', 'hint'));
-    const [memberText, memberTone] = membershipLabel(a.membership); name.append(pill(memberText, memberTone));
+    if (spaceIsPaying(a.space_credit)) {
+      name.append(pill(`空间付费 · ${a.space_credit.active_node_name || a.space_credit.active_node_id}`, 'ok'));
+    } else if (a.membership?.available && !a.membership.stale && a.membership.plan) {
+      name.append(pill(`个人额度 · ${a.membership.plan}`, ''));
+    }
     const state = node('div', '', 'fleet-state');
     if (r.error) state.append(pill('无法连接', 'bad'));
     else {
       const [text, tone] = SCHED[a.sub2api?.schedulable] || SCHED.unknown; state.append(pill(a.hold ? '手动暂停' : text, a.hold ? 'warn' : tone));
       if (a.sub2api?.managed && !a.sub2api.reachable) state.append(pill('反向未通', 'warn'));
-      if (a.relay && a.relay.ready === false) {
+      if (a.needs_reauth) {
+        state.append(pill('需要重新登录', 'bad'));
+      } else if (a.relay && a.relay.ready === false) {
         // The relay names the reason in machine fields; "quota" means the account's
-        // shared pool is spent (retry-after), not that the credential is dead.
+        // personal/shared pool is spent (retry-after), not that the credential is dead.
         const failure = a.last_probe_failure;
         const quota = failure?.kind === 'quota';
-        state.append(pill(quota ? (failure.retry_after_sec ? `共享额度用尽 · ${Math.round(failure.retry_after_sec / 60)}分` : '共享额度用尽') : '上游未就绪', quota ? 'warn' : 'bad'));
+        const waitMin = a.probe_cooldown_sec_left ? Math.ceil(a.probe_cooldown_sec_left / 60) : (failure?.retry_after_sec ? Math.round(failure.retry_after_sec / 60) : 0);
+        state.append(pill(quota ? (waitMin ? `额度用尽 · 冷却 ${waitMin}分` : '额度用尽') : '上游未就绪', quota ? 'warn' : 'bad'));
       }
-      if (a.needs_reauth) state.append(pill('需要重新登录', 'bad'));
       if (a.sub2api_codex?.managed) state.append(pill(`Codex ${SCHED[a.sub2api_codex.schedulable]?.[0] || '等待'}`, a.sub2api_codex.schedulable === 'on' ? 'info' : ''));
     }
     const load = node('div', '', 'fleet-load'); const c = a.counters || {};
     load.append(node('b', a.inflight == null ? '—' : String(a.inflight)), node('span', `在途 · 成功 ${c.ok ?? '—'} · 失败 ${c.err ?? '—'}`, 'hint'));
-    row.replaceChildren(name, state, quotaMini(a.quota), load);
+    row.replaceChildren(name, state, quotaMini(a.quota, a.space_credit), load);
     });
   }
   renderFleet(); renderAlerts();
@@ -503,17 +560,17 @@ function renderFleet() {
 }
 function renderAlerts() {
   const rows = fleetRows.map(r => ({ row: r, flags: accountFlags(r) })).filter(r => r.flags.length);
-  const counts = { expired:0, expiring:0, low_quota:0, other:0 };
+  const counts = { reauth: 0, quota_exhausted: 0, low_quota: 0, other: 0 };
   for (const item of rows) for (const flag of item.flags) { if (flag in counts) counts[flag]++; else counts.other++; }
   renderChanged('account-alerts', [rows.map(r => [identity(r.row), r.row.summary.account_name, r.flags]), counts], box => {
     box.replaceChildren();
     const top = node('div', '', 'alert-summary');
-    for (const [name, count, tone] of [['已到期',counts.expired,'bad'],['三天内到期',counts.expiring,'warn'],['额度偏低',counts.low_quota,'warn'],['待检查状态',counts.other,'info']]) top.append(pill(`${name} ${count}`, count ? tone : ''));
+    for (const [name, count, tone] of [['登录失效', counts.reauth, 'bad'], ['个人额度耗尽', counts.quota_exhausted, 'bad'], ['个人额度偏低', counts.low_quota, 'warn'], ['其他状态', counts.other, 'info']]) top.append(pill(`${name} ${count}`, count ? tone : ''));
     box.append(top);
-    if (!rows.length) { box.append(empty('当前已读取的账号没有到期、低额度或连接提醒。')); return; }
+    if (!rows.length) { box.append(empty('当前已读取的账号没有登录失效、额度耗尽或连接异常提醒。')); return; }
     for (const {row,flags} of rows.slice(0,10)) {
       const button = node('button', '', 'account-alert'); button.type = 'button';
-      button.append(node('b', row.summary.account_name || label(row)), node('span', flags.map(f => FLAG_LABELS[f]).join(' · '), 'hint'));
+      button.append(node('b', row.summary.account_name || label(row)), node('span', flags.map(f => FLAG_LABELS[f] || f).join(' · '), 'hint'));
       button.addEventListener('click', guarded(async () => { await selectAccount({target:row.target,account:row.account}); await showView('accounts'); }));
       box.append(button);
     }
@@ -632,33 +689,36 @@ async function spaceCard(force = false) {
     card.dataset.funded = c.space_funded ? 'yes' : 'no';
     const head = node('div', '', 'space-head');
     head.append(node('strong', row.name || row.node_id), node('span', row.kind === 'managed' ? '空间' : '机器', 'chip'));
-    if (c.payer === 'space') head.append(node('span', '当前付费来源', 'chip ok'));
+    head.append(node('span', c.payer === 'space' ? '当前扣费：空间额度' : '当前扣费：个人额度', c.payer === 'space' ? 'chip ok' : 'chip'));
     card.append(head);
     card.append(node('div', row.node_id, 'hint mono'));
     if (c.balance === null || c.balance === undefined) {
       card.append(node('p', c.error ? `余额读取失败：${c.error}` : '余额未知', 'hint'));
     } else {
       const line = node('div', '', 'space-balance');
-      line.append(node('b', Number(c.balance).toLocaleString()), node('span', ` / ${Number(c.funded ?? 0).toLocaleString()} 已充值`));
+      line.append(node('b', fmtUnits(Number(c.balance))), node('span', ` / ${fmtUnits(Number(c.funded ?? 0))} 已充值（空间池）`));
       card.append(line);
       const pct = c.funded > 0 ? Math.max(0, Math.min(100, (c.balance / c.funded) * 100)) : 0;
       const meter = node('div', '', 'meter'), fill = document.createElement('i');
       fill.style.width = pct + '%'; meter.append(fill); card.append(meter);
-      card.append(node('p', `已用 ${Number(c.used ?? 0).toLocaleString()}${c.empty_reason ? ` · ${c.empty_reason === 'space_empty' ? '空间未充值' : c.empty_reason}` : ''}`, 'hint'));
+      const meDetail = c.me && (c.me.cap != null || c.me.used != null)
+        ? ` · 本人已用 ${fmtUnits(Number(c.me.used ?? 0))}${c.me.cap != null ? ` / 上限 ${fmtUnits(Number(c.me.cap))}` : ''}`
+        : '';
+      card.append(node('p', `空间已用 ${fmtUnits(Number(c.used ?? 0))}${meDetail}${c.empty_reason ? ` · ${c.empty_reason === 'space_empty' ? '空间未充值' : c.empty_reason}` : ''}`, 'hint'));
     }
-    const canSwitch = c.balance !== null && c.balance !== undefined && c.payer !== 'space';
-    if (canSwitch) {
-      const btn = node('button', '用这个空间的额度', 'secondary');
+    const canSwitchToSpace = c.balance !== null && c.balance !== undefined && c.payer !== 'space';
+    if (canSwitchToSpace) {
+      const btn = node('button', '改用空间额度付费', 'secondary');
       btn.type = 'button';
       btn.addEventListener('click', guarded(async () => {
         const scope2 = { ...selected };
-        if (!c.space_funded) { notice(`${row.name} 余额为 0，切换后不会有可用额度。`, true); }
+        if (!c.space_funded) { notice(`${row.name || row.node_id} 余额为 0，切换后会自动回落到个人额度。`, true); }
         btn.disabled = true;
         try {
           const r = await api('space-pool', scoped({ node: row.node_id, mode: 'space', confirm: true }, scope2), scope2.target);
           if (!sameAccount(scope2)) return;
           const after = r.credit;
-          notice(`${row.name} 已设为付费来源${after && after.balance != null ? `，余额 ${Number(after.balance).toLocaleString()}` : ''}。后续请求会从这个空间扣费。`,
+          notice(`${row.name || row.node_id} 已切换为空间额度付费${after && after.balance != null ? `，空间余额 ${fmtUnits(Number(after.balance))}` : ''}。后续请求将从该空间扣费。`,
             !after || !after.space_funded);
           spacesCache.at = 0; await spaceCard(true);
         } catch (err) { notice(`切换失败：${err.message}`, true); }
@@ -666,7 +726,23 @@ async function spaceCard(force = false) {
       }));
       card.append(btn);
     } else if (c.payer === 'space') {
-      card.append(node('p', '当前由这个空间付费', 'hint ok-text'));
+      const actions = node('div', '', 'row');
+      actions.append(node('p', '当前由该空间池扣费（不消耗个人额度）', 'hint ok-text'));
+      const backBtn = node('button', '切回个人额度', 'quiet small');
+      backBtn.type = 'button';
+      backBtn.addEventListener('click', guarded(async () => {
+        const scope2 = { ...selected };
+        backBtn.disabled = true;
+        try {
+          await api('space-pool', scoped({ node: row.node_id, mode: 'personal', confirm: true }, scope2), scope2.target);
+          if (!sameAccount(scope2)) return;
+          notice(`${row.name || row.node_id} 已切回个人额度付费。`);
+          spacesCache.at = 0; await spaceCard(true);
+        } catch (err) { notice(`切回失败：${err.message}`, true); }
+        finally { backBtn.disabled = false; }
+      }));
+      actions.append(backBtn);
+      card.append(actions);
     }
     return card;
   }));
@@ -725,16 +801,29 @@ async function overview() {
   renderChanged('quota', [identity(read.scope), quota, Math.floor(Date.now() / 60000)], () => {
   $('quota').replaceChildren();
   $('quota-time').textContent = quota.observed_at ? `采样于 ${relative(Date.parse(quota.observed_at) || quota.observed_at)}${quota.stale ? ' · 已过期' : ''}` : '等待首次采样';
-  if (!quota.available || quota.stale) $('quota').append(empty('当前额度未知或快照已过期，请勿把旧值当作实时余额。'));
+  if (!quota.available || quota.stale) $('quota').append(empty('当前个人额度未知或快照已过期，请勿把旧值当作实时余额。'));
   else if (quota.unmetered) $('quota').append(empty('上游标记为不计量'));
   if (quota.available && !quota.stale) for (const w of quota.windows || []) {
     const pct = w.remaining_percent, box = node('div', '', 'quota-window');
-    box.dataset.level = quotaLevel(pct);
-    const head = node('div', '', 'quota-head'); head.append(node('span', w.name));
+    box.dataset.level = w.exhausted ? 'bad' : quotaLevel(pct);
+    const head = node('div', '', 'quota-head');
+    head.append(node('span', w.name === 'personal' ? '个人额度池' : `个人额度 · ${w.name}`));
     if (w.model_scoped) head.append(node('span', '模型专用', 'chip'));
-    box.append(head, node('strong', pct == null ? '未知' : `剩余 ${pct}%`));
+    if (w.exhausted) head.append(node('span', '已耗尽', 'chip'));
+    const headline = pct == null
+      ? (w.remaining != null ? `剩余 ${fmtUnits(w.remaining)}` : '未知')
+      : (w.exhausted ? '剩余 0%（已耗尽）' : `剩余 ${pct}%`);
+    box.append(head, node('strong', headline));
+    if (w.remaining != null || w.budget != null || w.used != null) {
+      const parts = [];
+      if (w.remaining != null && w.budget != null) parts.push(`剩余 ${fmtUnits(w.remaining)} / 总额 ${fmtUnits(w.budget)}`);
+      else if (w.remaining != null) parts.push(`剩余 ${fmtUnits(w.remaining)}`);
+      else if (w.budget != null) parts.push(`总额 ${fmtUnits(w.budget)}`);
+      if (w.used != null) parts.push(`已用 ${fmtUnits(w.used)}`);
+      box.append(node('p', parts.join(' · ') + '（上游单位）', 'hint'));
+    }
     if (pct != null) { const meter = node('div', '', 'meter'), fill = document.createElement('i'); fill.style.width = Math.max(0, Math.min(100, pct)) + '%'; meter.append(fill); box.append(meter); }
-    const reset = node('p', w.reset_at ? `${relative(Date.parse(w.reset_at) || w.reset_at)}重置` : '重置时间未知', 'hint');
+    const reset = node('p', w.reset_at ? `${relative(Date.parse(w.reset_at) || w.reset_at)}重置` : '按量计费（无固定重置时间）', 'hint');
     if (w.reset_at) reset.title = new Date(w.reset_at).toLocaleString();
     box.append(reset); $('quota').append(box);
   }
