@@ -1,20 +1,14 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.6**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.7**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
 
-**0.9.6**：新增 `space.session_reuse`（默认关闭）——开启后复用上一个回合的 `sessionKey`，只付一次约 19k tokens 的 agent 基线。上下文会跨请求累积，仅在单用户部署使用；`max_concurrency > 1` 时自动退回干净会话（并发共用会话会串流）。
+**0.9.7**：修复反代与 sub2api 的模型列表加载与自动同步问题——relay 后端 `GET /v1/models` 在上游 429/5xx 时自动降级 `/v1/model-roster`（不触发退避）；修复 sub2api Codex（OpenAI）账号回读校验失败、共享额度耗尽时健康循环跳过 `model_mapping` 同步，以及 `config.example.json` 残留旧 4 系列白名单的问题；修复 `backend: "space"` 的 `getCatalog()` 并发竞态/断连卡死、`probeUpstream`、面板门禁与 `[1m]` 模型启停，以及 `deploy-agent.py` 对 `space` 后端的升级就绪探测。
 
 **0.9.6**：新增 `space.session_reuse`（默认关闭）——开启后复用上一个回合的 `sessionKey`，只付一次约 19k tokens 的 agent 基线。上下文会跨请求累积，仅在单用户部署使用；`max_concurrency > 1` 时自动退回干净会话（并发共用会话会串流）。
 
 **0.9.5**：新增 `backend: "space"`——把 `/v1/messages` 变成**云空间里的 agent 回合**，费用从空间额度扣。通道是 WebSocket（`/v2/gateway/session` → `wss://…/v2/gateway/ws` → `prompt` 帧），不是 HTTP 路由。语义差别如实暴露：tools 被丢弃、不返回 tool_use、每次约 19–20k tokens 的 agent 基线。流式打开在 `streaming` 阶段而非首个 token，带 15s 心跳与 50ms 合并；客户端断开时向空间发 `stop`。见 [空间后端](SPACE-BACKEND.md)。
 
-**0.9.5**：新增 `backend: "space"`——把 `/v1/messages` 变成**云空间里的 agent 回合**，费用从空间额度扣。通道是 WebSocket（`/v2/gateway/session` → `wss://…/v2/gateway/ws` → `prompt` 帧），不是 HTTP 路由。语义差别如实暴露：tools 被丢弃、不返回 tool_use、每次约 19–20k tokens 的 agent 基线。流式打开在 `streaming` 阶段而非首个 token，带 15s 心跳与 50ms 合并；客户端断开时向空间发 `stop`。见 [空间后端](SPACE-BACKEND.md)。
-
 **0.9.4**：空间额度可在网页端选择——「运行概览」新增空间额度卡片，列出每个空间/机器的余额与当前付费来源，一键把有余额的空间设为付费来源。`/v2` 请求改为只发 access token，与官方客户端的调用方式一致。见 [空间额度说明](SPACE-CREDIT.md)。
-
-**0.9.4**：空间额度可在网页端选择——「运行概览」新增空间额度卡片，列出每个空间/机器的余额与当前付费来源，一键把有余额的空间设为付费来源。`/v2` 请求改为只发 access token，与官方客户端的调用方式一致。见 [空间额度说明](SPACE-CREDIT.md)。
-
-**0.9.3**：新增**空间额度**接口——Mirasim 的 `/v1/limits` 只报个人额度、不认空间；真正的空间账本在 `/v2/machines/<nodeId>/credit`，桥接器现在以 `bridge_secret` 鉴权透出（`/v2/machines`、`/v2/machines/member-seats`、`/v2/machines/<nodeId>/credit`），并提供 `space-credit` 命令。见 [空间额度说明](SPACE-CREDIT.md)。
 
 **0.9.3**：新增**空间额度**接口——Mirasim 的 `/v1/limits` 只报个人额度、不认空间；真正的空间账本在 `/v2/machines/<nodeId>/credit`，桥接器现在以 `bridge_secret` 鉴权透出（`/v2/machines`、`/v2/machines/member-seats`、`/v2/machines/<nodeId>/credit`），并提供 `space-credit` 命令。见 [空间额度说明](SPACE-CREDIT.md)。
 
@@ -137,16 +131,10 @@ node mirasim-bridge.js serve
 | `local_only.single_concurrency` | 默认 true；开启后同一账号同一时刻只放行一个推理请求，`/__status` 与账号摘要同时报告配置值和实际生效值 |
 | `local_only.idle_probe` / `idle_liveness_sec` | 默认 true / 1800 秒；空闲期不再每 tick 探测，只有超过该时长没有任何上游交互时才发一次存活探测。已知不健康时不静默 |
 | `local_only.quota_min_interval_sec` / `membership_min_interval_sec` | 默认 900 / 1800 秒；local_only 下额度与会员后台轮询的下限，已配置更长值不会被缩短 |
-
-**`local_only` 是什么、不是什么。** 它减少的是本地行为：并发数、后台轮询频率、空闲期的合成请求。上游因此看到的是这台机器真实的样子——一个账号、一个设备、一次一个请求。它**不**修改请求签名、设备标识、`client_version`、请求节奏，也不会把流量伪装成官方客户端；那属于规避上游的访问控制，本项目不提供。目标是把「看起来像多账号共用池」降回「看起来就是一个自用账号」，而不是让检测失效。
-| `local_only.enabled` | 默认 false。单账号自用形态：把本地并发、后台轮询和空闲探测收窄到「一台机器一个账号」的样子。见下方说明 |
-| `local_only.single_concurrency` | 默认 true；开启后同一账号同一时刻只放行一个推理请求，`/__status` 与账号摘要同时报告配置值和实际生效值 |
-| `local_only.idle_probe` / `idle_liveness_sec` | 默认 true / 1800 秒；空闲期不再每 tick 探测，只有超过该时长没有任何上游交互时才发一次存活探测。已知不健康时不静默 |
-| `local_only.quota_min_interval_sec` / `membership_min_interval_sec` | 默认 900 / 1800 秒；local_only 下额度与会员后台轮询的下限，已配置更长值不会被缩短 |
-
-**`local_only` 是什么、不是什么。** 它减少的是本地行为：并发数、后台轮询频率、空闲期的合成请求。上游因此看到的是这台机器真实的样子——一个账号、一个设备、一次一个请求。它**不**修改请求签名、设备标识、`client_version`、请求节奏，也不会把流量伪装成官方客户端；那属于规避上游的访问控制，本项目不提供。目标是把「看起来像多账号共用池」降回「看起来就是一个自用账号」，而不是让检测失效。
 | `shutdown.drain_timeout_sec` | 30 秒；先摘流量、等请求结束，再关闭保活 |
 | `shutdown.total_timeout_sec` | 150 秒，覆盖注册/暂停/排空的总时间；systemd 超时必须更长 |
+
+**`local_only` 是什么、不是什么。** 它减少的是本地行为：并发数、后台轮询频率、空闲期的合成请求。上游因此看到的是这台机器真实的样子——一个账号、一个设备、一次一个请求。它**不**修改请求签名、设备标识、`client_version`、请求节奏，也不会把流量伪装成官方客户端；那属于规避上游的访问控制，本项目不提供。目标是把「看起来像多账号共用池」降回「看起来就是一个自用账号」，而不是让检测失效。
 
 可用环境变量：`SUB2API_BASE_URL`、`SUB2API_ADMIN_API_KEY`、`MIRASIM_ACCOUNT_NAME`、`MIRASIM_LISTEN_HOST`、`MIRASIM_LISTEN_PORT`、`MIRASIM_BRIDGE_SECRET`。
 

@@ -994,7 +994,7 @@ function renderModels(scope = { ...selected }) {
       pill(families.length + ' 个系列', 'info'),
       ...(withdrawn ? [pill(`已下架 ${withdrawn}`, 'bad')] : []),
       ...(notServed ? [pill(`未路由 ${notServed}`, 'warn')] : []),
-      ...(source === 'roster' ? [pill('读取自 roster', 'warn')] : [])));
+      ...(source === 'roster' ? [pill('读取自 roster', 'warn')] : source === 'space' ? [pill('读取自空间网关', 'info')] : [])));
   renderChanged('families', [identity(scope), modelRows.map(m => [m.id, m.family, m.enabled])], () => renderFamilies());
   const liveRows = new Set(modelRows.map(m => identity(scope) + '|' + m.id));
   for (const [id] of modelNodes) if (!liveRows.has(id)) modelNodes.delete(id);
@@ -1021,6 +1021,7 @@ async function models() {
     throw err;
   }
   if (!read.valid()) return;
+  cardState($('models')?.closest?.('.card') || $('models'), '');
   modelRows = rows; modelsFor = identity(read.scope); modelsUpdatedAt = Date.now();
   modelRows.sort((a, b) => familyOrder(a.family) - familyOrder(b.family) || (a.family || '').localeCompare(b.family || '') || a.id.localeCompare(b.id));
   renderModels(read.scope); markRefreshed();

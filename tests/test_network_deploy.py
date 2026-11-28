@@ -479,6 +479,10 @@ class ReadinessProbeTests(unittest.TestCase):
                 self.assertNotIn('hidden-secret', result.stdout)
                 payload.update(backend='session', keepalive={'ready': True})
                 self.assertEqual(probe().returncode, 0, 'session backend does not have relay.ready')
+                payload.update(backend='space', space={'ready': True})
+                space_result = probe()
+                self.assertEqual(space_result.returncode, 0, 'space backend must pass readiness probe')
+                self.assertTrue(json.loads(space_result.stdout)['upstream_ready'])
                 response_code = 503
                 self.assertNotEqual(probe().returncode, 0)
                 response_code = 200

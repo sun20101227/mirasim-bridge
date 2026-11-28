@@ -1,5 +1,18 @@
 # 变更记录
 
+## 0.9.7 — 2026-11-28（反代与 sub2api 模型目录修复、space 后端完善与重复清理）
+- **反代 `GET /v1/models` 自动降级 roster**：relay 后端请求上游 `/v1/models` 遇到 429（如 `credit_exhausted_shared`）或 5xx 时，自动回落到 `/v1/model-roster` 返回标准 `{ object: "list", data: [...] }`（响应头 `x-mirasim-catalog-source: roster`），且不误触全账号退避。修复 `replaceCatalogRows()` 在对象映射形态目录（`{ models: { ... } }`）下残留未过滤项的问题。
+- **修复 sub2api 自动模型列表同步不完整**：
+  - `syncAccountModels()` 适配原版 sub2api OpenAI（Codex）账号的 `FetchOpenAIAccountModels` 回读语义，并在更新 `model_mapping` 后补触发 `sync-upstream` 刷新 `upstream_model_metadata`；
+  - `accountHealthTick()` 在个人共享额度耗尽但 `/v1/model-roster` 可达时仍同步 `model_mapping`（同时保持账号暂停），避免 sub2api 长期回落到内置 12 个默认模型；`cmdServe` 启动初始探测覆盖 `space` 后端；
+  - 修正 `config.example.json` 残留的旧版 4 系列 `model_filter`（改为 `""` 与 `DEFAULT_CONFIG` 对齐），清理重复的 `local_only` 配置块。
+- **完善 `backend: "space"` 目录与升级链路**：
+  - `SpaceGateway.getCatalog()` 合并并发请求至单一 `catalogFlight`，断连（`#onClose`）或发送失败立即 reject，不再卡死 15s 超时；
+  - `probeUpstream()` 补齐 `target.space` 分支；`handleSpaceProxy` 的 `GET /v1/models` 统一走 `catalogRows()` 并在实时拉取失败时依次降级缓存目录与 roster；
+  - `lib/panel.js` 放通 `space` 后端通过面板门禁、`space-credit`/`space-pool` 及 `catalogRowsFor()`，补齐 `[1m]` 后缀启停/测试与 `quota_factor`/`auto_compact_ratio`/`adaptive` 字段；`web/app.js` 在重试成功时清除模型卡片旧错误横幅；
+  - `scripts/deploy-agent.py` 的 `READY_JS` 识别 `backend: "space"` 配合 `/__status` 的 `space` 状态段，避免 `space` 容器升级必触发回滚。
+- **清理重复代码/文档与加固门禁**：清理 `lib/space-gateway.js`、`mirasim-bridge.js`、`tests/space-backend.test.js`、`README.md`、`CHANGELOG.md`、`.gitignore` 中历史重复落盘块，并将 `lib/space-*.js` 纳入 `tests/no-duplicate-definitions.test.js`。
+
 ## 0.9.6 — 2026-11-01（空间会话复用）
 - 修正文档中「tools 完全不可用」的说法：`prompt` 帧确实没有 `tools` 字段，但网关有独立的 MCP 通道——`saveMcp` 可给空间注册 MCP server（实测注册 `filesystem` 后 `servers` 立即出现、`removeMcp` 后回到空），工具能力由此获得。桥接器不自动注册：那会改动空间持久状态，多调用方场景也无法决定装什么。见 [空间后端](SPACE-BACKEND.md)。
 - **新增 `space.session_reuse`（默认 false）**：开启后复用上一个回合的 `sessionKey`，只付一次约 19k tokens 的 agent 基线。代价是上下文跨请求累积，只在「每个请求都是同一个人」的单用户部署里开启。
@@ -15,10 +28,8 @@
 - 错误映射：空间回 422（模型不支持）→ **400**，不伪装成上游故障，避免 sub2api 把账号判成不健康。`error` 帧与 `session.patch.set.error` 两条路径统一走 `spaceError()` 提取状态码。
 - 模型名不做本地映射：客户端发 `claude-opus-5-5`，空间自己规范化成 `claude-opus-5-5[1m]`；响应的 `model` 用服务端回帧值。
 - 新增 `space.max_concurrency`（默认 1，范围 1–16）：space 回合**在协议层无法取消**，被放弃的请求仍会跑完并扣额度，所以用拒绝任务来兜底。`effectiveConcurrency()` 取它与 `forward.max_concurrency` 的较小值；relay 后端不受影响。
-- 新增 `space.max_concurrency`（默认 1，范围 1–16）：space 回合**在协议层无法取消**，被放弃的请求仍会跑完并扣额度，所以用拒绝任务来兜底。`effectiveConcurrency()` 取它与 `forward.max_concurrency` 的较小值；relay 后端不受影响。
 - 并发必须自限（`queued` 字段实测不可靠）；`sessionKey` 不可复用（`patch` 帧按会话广播、不带 clientRef，复用会混流）。计费落账有 15–60 秒延迟且可能分批，桥接器只报原始快照。
 - 实测不可用的路径已记入文档：`credit/keys` → `403 trial_space`（体验空间不能建密钥）、`/v2/gateway/model/v1/messages` → `401 turn capability missing`、`turn-capability` → `401 machine-auth: key`（需云实例私钥）、`spaceCreditOnly` 被拒、`gatewayModelRoster` 会断连。
-- **客户端断开时向空间发 `stop`**：`stop` 帧带 `taskId` 能真正中断生成，但 host 之后不发终态帧（回合悬挂）。所以 abort 路径先发 stop 拿它的副作用（停止生成、少扣 token），再本地立即 settled，不等永远不来的 ack。为此新增记录 `accepted` 帧里的 `taskId`——不带它 stop 会打中该会话上正在跑的任何任务，这是协议文档警告的竞态。新增回归 1 项。
 - **客户端断开时向空间发 `stop`**：`stop` 帧带 `taskId` 能真正中断生成，但 host 之后不发终态帧（回合悬挂）。所以 abort 路径先发 stop 拿它的副作用（停止生成、少扣 token），再本地立即 settled，不等永远不来的 ack。为此新增记录 `accepted` 帧里的 `taskId`——不带它 stop 会打中该会话上正在跑的任何任务，这是协议文档警告的竞态。新增回归 1 项。
 - **真实端到端已验收**（2026-11-01，space-316be）：`GET /v1/models` 200/15 个模型；`GET /v1/limits` 200（personal + space `bal=1057 payer=space`）；`POST /v1/messages/count_tokens` 200/19003（本地估算，不烧额度）；`POST /v1/messages` 流式与非线性均 200，文本 `E2E_LIVE_OK` / `NONSTREAM_OK`，`model` 为服务端回的 `claude-opus-5-5[1m]`；SSE 事件序完整，首事件 2175ms。同轮空间账本 `balance 1057→1047`、`used 193→203`，`payer` 保持 `space`。
 - 验证：**315 项 Node 回归**（新增 `tests/space-backend.test.js` 39 项：假 WS 帧序列、断线、超时、catalog 无 reqId 回显、JWT 到期重签、422 透传、SSE 事件序、流式开流时机、合并字节等价、`toUsage` 口径、用量落账）。
@@ -29,12 +40,6 @@
 - 历史流量（`~/.mirasim/traffic/`）显示 claude 请求曾成功 2328 次，最后一次成功为 2026-10-05，之后全部失败——上游行为变化，非本地回归。
 - 验证：273 项 Node 回归（新增 4 项）、66 项 Python、68 项自测、打包 114 文件含 wasm。
 
-## 未发布 — 2026-11-01（wire format 对齐验证）
-- 把官方桌面客户端的签名内核（`cc_sign` / `cc_seal` / `cc_canonical` 的 wasm）原样存入 `lib/vendor/cc.wasm`，新增 `tests/official-wire-format.test.js` 用它做标准答案：canonical 字符串、加密信封、Ed25519 签名三项**逐字节比对通过**，信封内外 header 划分与官方 `RSi`/`Brc` 规则一致。
-- 新增 [WIRE-FORMAT.md](WIRE-FORMAT.md) 记录比对了什么、怎么复现，以及仍未解决的部分：relay 对推理请求仍返回 `401 device_signature (missing_headers)`。已排除 deviceId、credential 来源、5 个客户端版本、call id 位置、meta 补全、改用官方 wasm 签名/封印、以及桌面端实时凭证等因素。
-- 历史流量（`~/.mirasim/traffic/`）显示 claude 请求曾成功 2328 次，最后一次成功为 2026-10-05，之后全部失败——上游行为变化，非本地回归。
-- 验证：273 项 Node 回归（新增 4 项）、66 项 Python、68 项自测、打包 114 文件含 wasm。
-
 ## 0.9.4 — 2026-11-01（空间额度可选、客户端签名对齐）
 - **`/v2` 请求改为与官方客户端完全一致**：只发 `authorization: Bearer <access token>`，不再带 `x-mirasim-*` 签名头。官方实现 `server-main.cjs` 的 `ugn()` 就是这么调的；之前多发的签名头上游虽然接受，但不是它该看到的东西。真实浏览器 + 真实上游验证通过。
 - **网页端可选择用哪个空间的额度**：「运行概览」新增**空间额度**卡片，列出每个空间/机器、余额、当前付费来源，余额非零的空间带「用这个空间的额度」按钮。点击即 `PUT /v2/machines/<node>/credit/mode`，成功后回读账本刷新显示。
@@ -43,25 +48,6 @@
 - 空间列表一次性返回每个节点的余额（并行读取）；单个节点读失败时该行标 `balance: null` + 原因，不影响其他行。
 - 顺手清掉三处既有重复：`web/app.js` 里重复的 `check-reauth` 监听器、`spaceCard()` 调用与刷新按钮绑定，以及 `web/index.html` 里重复的空间额度卡片（编辑工具反复落盘导致，均已被 `no-duplicate-definitions` 门禁之外的人工核对发现）。
 - 验证：269 项 Node 回归（新增 4 项：`/v2` 只带 token、只放行两个写路由、`confirm` 强制、列表降级）、66 项 Python、68 项自测；真实 Chromium 打开面板确认卡片渲染与登录态正常。
-
-## 0.9.4 — 2026-11-01（空间额度可选、客户端签名对齐）
-- **`/v2` 请求改为与官方客户端完全一致**：只发 `authorization: Bearer <access token>`，不再带 `x-mirasim-*` 签名头。官方实现 `server-main.cjs` 的 `ugn()` 就是这么调的；之前多发的签名头上游虽然接受，但不是它该看到的东西。真实浏览器 + 真实上游验证通过。
-- **网页端可选择用哪个空间的额度**：「运行概览」新增**空间额度**卡片，列出每个空间/机器、余额、当前付费来源，余额非零的空间带「用这个空间的额度」按钮。点击即 `PUT /v2/machines/<node>/credit/mode`，成功后回读账本刷新显示。
-- 新增 `space-pool` 管理操作（写），必须带 `confirm: true`；`panel-host.py` 里只进 `OPERATIONS` 不进 `READ_OPERATIONS`，会参与升级/OAuth 互斥。
-- `RelayClient` 现在只放行 `/v2` 的两个写路由（`mode`、`prefer`）；`transfers`、`caps` 等仍然拒绝——它们直接转移余额。
-- 空间列表一次性返回每个节点的余额（并行读取）；单个节点读失败时该行标 `balance: null` + 原因，不影响其他行。
-- 顺手清掉三处既有重复：`web/app.js` 里重复的 `check-reauth` 监听器、`spaceCard()` 调用与刷新按钮绑定，以及 `web/index.html` 里重复的空间额度卡片（编辑工具反复落盘导致，均已被 `no-duplicate-definitions` 门禁之外的人工核对发现）。
-- 验证：269 项 Node 回归（新增 4 项：`/v2` 只带 token、只放行两个写路由、`confirm` 强制、列表降级）、66 项 Python、68 项自测；真实 Chromium 打开面板确认卡片渲染与登录态正常。
-
-## 0.9.3 — 2026-10-31（空间额度）
-- **新增空间额度接口**。Mirasim 有两套额度，`/v1/limits` 只报 personal（`subject: usr_…`），**完全不认空间维度**——实测 `?space=` 和 `x-mirasim-space` 都被忽略。真正的空间账本在 `GET /v2/machines/<nodeId>/credit`，用 access token 鉴权、不需要签名或加密信封。
-- 桥接器新增三个只读接口，均要求 `bridge_secret`：`GET /v2/machines`（可见机器/空间）、`GET /v2/machines/member-seats`（座位与归属）、`GET /v2/machines/<nodeId>/credit`（单节点额度）。只放行 GET。
-- 新增 `lib/space-credit.js` 归一化上游响应：`space_funded` 区分「空间池有额度」与「机器余额非零」，`payer` 标出从哪套额度扣费，`empty_reason: space_empty` 表示空间未充值（正常状态，不是错误）。未知字段丢弃，不编造数值。
-- 新增 CLI：`space-credit [nodeId] [--raw]`。
-- 新增管理端操作 `space-credit`（`{account?, node?}`），宿主机与容器两层白名单同步放行，按只读操作处理。
-- 安全性：`nodeId` 只接受 `pc-…`/`space-…`/`alloc_…` 形状，且**先做百分号解码再校验**——测试发现 `a%2F..%2Fb` 原本能绕成正则合法值，已修复并加回归，防止桥接器变成任意路径代理。
-- 边界：不提供充值、转账、改 payer、改上限；`can.toggle`/`can.set_caps`/`can.transfer` 仅作为上游事实透出。详见 [空间额度说明](SPACE-CREDIT.md)。
-- 验证：261 项 Node 回归（新增 8 项）、66 项 Python 测试、68 项自测通过；对 `relay.mirasim.ai` 实测确认 `/v1/limits` 忽略空间参数、`space-316be` 账本返回 `balance 1182 / funded 1250 / used 68`、空空间返回 `space_empty`。
 
 ## 0.9.3 — 2026-10-31（空间额度）
 - **新增空间额度接口**。Mirasim 有两套额度，`/v1/limits` 只报 personal（`subject: usr_…`），**完全不认空间维度**——实测 `?space=` 和 `x-mirasim-space` 都被忽略。真正的空间账本在 `GET /v2/machines/<nodeId>/credit`，用 access token 鉴权、不需要签名或加密信封。

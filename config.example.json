@@ -43,14 +43,6 @@
     "quota_min_interval_sec": 900,
     "membership_min_interval_sec": 1800
   },
-  "local_only": {
-    "enabled": false,
-    "single_concurrency": true,
-    "idle_probe": true,
-    "idle_liveness_sec": 1800,
-    "quota_min_interval_sec": 900,
-    "membership_min_interval_sec": 1800
-  },
   "health": {
     "interval_sec": 30,
     "fail_threshold": 2,
@@ -73,7 +65,7 @@
   },
   "constraints": {
     "sampling_models": "",
-    "model_filter": "^(claude-|gpt-|deepseek-|kimi-)",
+    "model_filter": "",
     "model_block": "",
     "default_max_tokens": 8192,
     "disabled_models": [

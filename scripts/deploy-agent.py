@@ -70,12 +70,12 @@ const r=http.get({host,port:Number(process.env.MIRASIM_LISTEN_PORT||c.listen?.po
 headers:{'x-api-key':process.env.MIRASIM_BRIDGE_SECRET||c.bridge_secret}},res=>{
 let raw='';res.on('data',d=>{raw+=d;if(raw.length>1048576)r.destroy()});
 res.on('end',()=>{try{const s=JSON.parse(raw);
-if(res.statusCode!==200||!/^\d+\.\d+\.\d+$/.test(s.version)||!['relay','session'].includes(s.backend))return process.exit(1);
+if(res.statusCode!==200||!/^\d+\.\d+\.\d+$/.test(s.version)||!['relay','session','space'].includes(s.backend))return process.exit(1);
 // A release must start a working bridge. Upstream capacity, manual pause and sub2
 // connectivity are separate operational states, not reasons to roll back its code.
 console.log(JSON.stringify({version:s.version,backend:s.backend,managed:!!s.sub2api?.managed,
 reachable:!!s.sub2api?.reachable,schedulable:['on','off','unknown','unmanaged'].includes(s.sub2api?.schedulable)?s.sub2api.schedulable:'unknown',
-upstream_ready:s.backend==='relay'?!!s.relay?.ready:!!s.keepalive?.ready}));process.exit(0);
+upstream_ready:s.backend==='relay'?!!s.relay?.ready:s.backend==='space'?!!s.space?.ready:!!s.keepalive?.ready}));process.exit(0);
 }catch{process.exit(1)}});
 });
 r.setTimeout(3000,()=>r.destroy());r.on('error',()=>process.exit(1));

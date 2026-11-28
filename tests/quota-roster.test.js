@@ -131,3 +131,45 @@ test('panel falls back to roster ids when the catalog is refused, and flags with
   assert.deepEqual(byId['gpt-6-luna'].effort.includes('ultra'), false);
   assert.equal(byId['gpt-6-astra'].withdrawn, false);
 });
+
+test('reverse-proxy GET /v1/models falls back to /v1/model-roster on relay 429 without tripping backoff', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-proxy-roster-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/device/session') return res.end('{"ticket":"t","expiresIn":600}');
+    if (req.url === '/v1/models') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3600', 'x-mirasim-error': 'mirasim-router:quota_exhausted' });
+      return res.end(QUOTA_BODY);
+    }
+    if (req.url === '/v1/model-roster') return res.end(JSON.stringify(ROSTER));
+    res.writeHead(404); res.end();
+  });
+  const origin = `http://127.0.0.1:${await listen(server)}`;
+  t.after(() => close(server));
+
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
+  cfg.constraints.disabled_models = ['gpt-6-luna'];
+  cfg.quota.enabled = false; cfg.membership.enabled = false; cfg.keepalive.enabled = false;
+  fs.writeFileSync(cfg._config_path, JSON.stringify(cfg));
+  fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify(createCredential({ access: 'access-test', refresh: 'refresh-test' })));
+
+  const ctx = b.newAccountCtx('main');
+  const bridgeServer = b.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2);
+  const base = `http://127.0.0.1:${await listen(bridgeServer)}`;
+  t.after(() => close(bridgeServer));
+
+  const r = await fetch(base + '/v1/models', { headers: { 'x-api-key': 'secret' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get('x-mirasim-catalog-source'), 'roster');
+  const body = await r.json();
+  assert.equal(body.object, 'list');
+  assert.deepEqual(body.data.map((m) => m.id).sort(), ['claude-opus-5-5', 'gpt-6-astra']);
+  assert.equal(ctx.backoffUntil, 0, 'roster fallback must not lock the account into an hour-long backoff');
+
+  // replaceCatalogRows must also replace object-map model catalogs without leaking filtered entries.
+  const replaced = b.replaceCatalogRows({ models: { 'gpt-6-astra': { owned_by: 'm' }, 'gpt-6-luna': { owned_by: 'm' } } }, [{ id: 'gpt-6-astra' }]);
+  assert.deepEqual(b.catalogRows(replaced).map((m) => m.id), ['gpt-6-astra']);
+});

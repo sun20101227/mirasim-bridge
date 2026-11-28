@@ -32,7 +32,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.6';
+const VERSION = '0.9.7';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -1282,8 +1282,9 @@ function replaceCatalogRows(value, rows) {
   const target = value?.result && isPlainObject(value.result) ? value.result : value;
   if (!isPlainObject(target)) return rows;
   const out = { ...value };
-  const key = Array.isArray(target.data) ? 'data' : Array.isArray(target.models) ? 'models'
-    : Array.isArray(target.items) ? 'items' : 'data';
+  const hasRows = (v) => Array.isArray(v) || isPlainObject(v);
+  const key = hasRows(target.data) ? 'data' : hasRows(target.models) ? 'models'
+    : hasRows(target.items) ? 'items' : 'data';
   if (target === value) out[key] = rows;
   else out.result = { ...target, [key]: rows };
   return out;
@@ -1424,7 +1425,6 @@ const targetCache = { at: 0, value: null };
 
 function resolveTarget(cfg, { preferPid = null, maxAgeMs = 2000, strict = false } = {}) {
   if (cfg.backend === 'relay') return { relay: getRelay(cfg), kind: 'relay' };
-  if (cfg.backend === 'space') return { space: getSpaceGateway(cfg), kind: 'space' };
   if (cfg.backend === 'space') return { space: getSpaceGateway(cfg), kind: 'space' };
   if (strict && !preferPid) return null;
   if (targetCache.value && Date.now() - targetCache.at < maxAgeMs) {
@@ -1638,6 +1638,12 @@ class KeepaliveSupervisor {
 async function probeUpstream(target, pathname, cfg) {
   try {
     const timeout = cfg.discovery.probe_timeout_ms * 4;
+    if (target.space) {
+      const rawModels = await target.space.getCatalog({ timeoutMs: timeout });
+      const rows = Array.isArray(rawModels) ? catalogRows(rawModels) : [];
+      const models = rows.map((m) => typeof m === 'string' ? m : m.id).filter((id) => isModelAllowed(id, cfg));
+      return { status: 200, models, modelCount: models.length, body: JSON.stringify({ object: 'list', data: models.map((id) => ({ id })) }), failure: null };
+    }
     const response = await requestUpstream(target, undefined, { method: 'GET', path: pathname,
       headers: { authorization: 'Bearer ' + (target.token || ''), 'anthropic-version': '2023-06-01', accept: 'application/json', 'accept-encoding': 'identity' },
       signal: AbortSignal.timeout(timeout), headersTimeout: timeout, idleTimeout: timeout });
@@ -1866,12 +1872,25 @@ async function syncAccountModels(cfg, id, { beforeWrite = async () => {}, accoun
     await s2.updateAccount(cfg, id, { credentials: { ...(account.credentials || {}), model_mapping: mapping } });
     const stored = await s2.getAccount(cfg, id);
     if (!matches(stored?.credentials?.model_mapping)) throw new Error('模型映射未成功保存，账号不能恢复调度');
+    // For OpenAI/Codex accounts, re-trigger sync-upstream after writing model_mapping
+    // so sub2api refreshes extra.upstream_model_metadata for the newly mapped models.
+    if (managed.platform === 'openai') {
+      await s2.syncModels(cfg, id).catch(() => {});
+    }
   }
   const result = await s2.listModels(cfg, id);
   const rows = Array.isArray(result) ? result : result?.items;
   if (!Array.isArray(rows)) throw new Error('模型映射回读格式错误');
   const saved = [...new Set(rows.map((m) => typeof m === 'string' ? m : m?.model_id || m?.id))].sort();
-  if (saved.length !== models.length || saved.some((model, i) => model !== models[i])) {
+  if (managed.platform === 'openai' && managed.family) {
+    // sub2api's OpenAI GET /accounts/:id/models prefers FetchOpenAIAccountModels (full live
+    // /v1/models catalog) over credentials.model_mapping. The exact mapping was already
+    // verified via getAccount() above, so verify every mapped model is present in readback.
+    const savedSet = new Set(saved);
+    if (models.some((model) => !savedSet.has(model))) {
+      throw new Error('保存后的模型目录与上游不一致，账号不能恢复调度');
+    }
+  } else if (saved.length !== models.length || saved.some((model, i) => model !== models[i])) {
     throw new Error('保存后的模型目录与上游不一致，账号不能恢复调度');
   }
   return { models, changed };
@@ -2427,6 +2446,11 @@ function handleInternal(req, res, cfg, ctx) {
       version: VERSION,
       backend: cfg.backend,
       relay: target?.relay ? { ready: target.relay.ready, probe: target.relay.probe || null } : undefined,
+      space: target?.space ? {
+        node_id: cfg.space.node_id,
+        connected: Boolean(target.space.connected),
+        ready: Boolean(target.space.connected || (Array.isArray(target.space.catalog) && target.space.catalog.length > 0)),
+      } : undefined,
       last_probe_failure: ctx.lastProbeFailure || null,
       roster: ctx.roster ? { fetched_at: ctx.roster.fetched_at, version: ctx.roster.version, served: ctx.roster.served.length } : null,
       quota: ctx.quota || { available: false, stale: true },
@@ -2582,21 +2606,49 @@ async function handleSpaceProxy(req, res, cfg, ctx, gateway) {
   const method = req.method;
 
   if (method === 'GET' && pathname === '/v1/models') {
+    let rawModels = null;
+    let source = 'space';
+    let lastErr = null;
     try {
-      const models = await gateway.getCatalog();
-      const data = (models || []).map((m) => {
-        const id = typeof m === 'string' ? m : m?.id;
-        return { id, object: 'model', created: 0, owned_by: 'mirasim-space' };
-      }).filter((m) => m.id && isModelAllowed(m.id, cfg));
-      ctx.counters.models_filtered += Math.max(0, (models || []).length - data.length);
-      const body = JSON.stringify({ object: 'list', data });
-      ctx.counters.ok++;
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
-      return res.end(body);
+      rawModels = await gateway.getCatalog();
     } catch (err) {
-      ctx.counters.err++;
-      return fail503(res, `space catalog failed: ${err.message}`);
+      lastErr = err;
+      if (Array.isArray(gateway.catalog) && gateway.catalog.length) {
+        rawModels = gateway.catalog;
+        source = 'space-cache';
+      } else {
+        const roster = await fetchRoster(cfg, ctx).catch(() => null);
+        const fallbackIds = roster ? rosterIds(roster) : [];
+        if (fallbackIds.length) {
+          rawModels = fallbackIds;
+          source = 'roster';
+          ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
+        }
+      }
     }
+    if (!rawModels) {
+      ctx.counters.err++;
+      return fail503(res, `space catalog failed: ${lastErr?.message || 'unavailable'}`);
+    }
+    let rows;
+    try { rows = catalogRows(rawModels); }
+    catch {
+      ctx.counters.err++;
+      return fail503(res, 'invalid space model catalog');
+    }
+    const data = rows.map((m) => {
+      const id = typeof m === 'string' ? m : m.id;
+      return { id, object: 'model', created: 0, owned_by: 'mirasim-space' };
+    }).filter((m) => m.id && isModelAllowed(m.id, cfg));
+    ctx.counters.models_filtered += Math.max(0, rows.length - data.length);
+    const body = JSON.stringify({ object: 'list', data });
+    ctx.counters.ok++;
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(body),
+      'x-mirasim-catalog-source': source,
+    });
+    return res.end(body);
   }
 
   if (method === 'GET' && pathname === '/v1/limits') {
@@ -3034,6 +3086,44 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     // 进程活着不等于凭证活着：通知保活器，连续达到阈值它会主动重启会话
     if (ctx.keepalive && target.is_keepalive) ctx.keepalive.noteUpstreamAuthFail();
     return fail503(res, `upstream auth failed (${status}); token invalidated`);
+  }
+
+  // --- GET /v1/models on relay: fallback to /v1/model-roster on 429/5xx ---
+  // Mirasim's /v1/models returns 429 credit_exhausted_shared when the personal shared
+  // pool is exhausted, while /v1/model-roster continues answering 200 with the routable
+  // catalog. Falling back keeps reverse-proxy clients and sub2api model sync working
+  // without tripping an hour-long backoff on a read-only catalog lookup.
+  if (req.method === 'GET' && pathname === '/v1/models' && target.relay && (status === 429 || status >= 500)) {
+    const text = await readStreamText(upRes);
+    const roster = await fetchRoster(cfg, ctx).catch(() => null);
+    const allIds = roster ? rosterIds(roster) : [];
+    const kept = allIds.filter((id) => isModelAllowed(id, cfg));
+    if (kept.length) {
+      ctx.counters.models_filtered += allIds.length - kept.length;
+      ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
+      const out = Buffer.from(JSON.stringify({
+        object: 'list',
+        data: kept.map((id) => ({ id, object: 'model', created: 0, owned_by: 'mirasim' })),
+      }), 'utf8');
+      countOk();
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': out.length,
+        'x-mirasim-catalog-source': 'roster',
+      });
+      return res.end(out);
+    }
+    if (status === 429 || status === 529) {
+      const sec = status === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
+      const retryAfter = String(upRes.headers['retry-after'] || '');
+      const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
+      ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + Math.max(Math.min(sec, cfg.backoff.max_sec), retrySec) * 1000);
+      warn(`上游 ${status} —— 本地退避 ${sec}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
+    }
+    countErr();
+    const buf = Buffer.from(text, 'utf8');
+    res.writeHead(status, mergedHeaders(upRes.headers, { 'content-length': buf.length }));
+    return res.end(buf);
   }
 
   if (status === 429 || status === 529) {
@@ -4079,8 +4169,11 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       warn(`${tag} 健康探测：没有可用的 agent 会话`);
     }
 
-    // 反向可达性：只在还没通过时定期重试
-    if (ctx.sm && forwardOk && (!ctx.reachable || tickCount % recheckEvery === 0)) {
+    // 反向可达性：只在还没通过时定期重试。共享额度耗尽但 /v1/model-roster 可用时，
+    // 也同步 model_mapping（bridge 的 /v1/models 会自动降级到 roster），避免 sub2api 长期停在默认 12 个模型；
+    // 账号仍因 forwardOk=false 保持暂停，不会被误恢复调度。
+    const canSyncModels = forwardOk || Boolean(ctx.lastProbeFailure?.kind === 'quota' && ctx.roster && rosterIds(ctx.roster).length > 0);
+    if (ctx.sm && canSyncModels && (!ctx.reachable || tickCount % recheckEvery === 0)) {
       try {
         const synced = await syncAccountModels(cfg, ctx.sm.accountId, {
           beforeWrite: () => ctx.sm.pause('更新上游模型映射'),
@@ -4095,7 +4188,7 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
     }
 
     const codex = ctx.codex;
-    if (codex.sm && forwardOk && (!codex.reachable || tickCount % recheckEvery === 0)) {
+    if (codex.sm && canSyncModels && (!codex.reachable || tickCount % recheckEvery === 0)) {
       try {
         const synced = await syncAccountModels(cfg, codex.sm.accountId, {
           account: codexAccount, beforeWrite: () => codex.sm.pause('更新 Codex 模型映射'),
@@ -4185,13 +4278,13 @@ async function cmdServe(cfg, args) {
       + `，额度轮询 ${effectiveInterval(cfg, 'quota')}s，会员轮询 ${effectiveInterval(cfg, 'membership')}s`);
     log('local_only 只收窄本地并发与后台轮询，不改签名、设备标识或请求节奏——上游看到的是本机真实形态，不是伪装的官方客户端');
   }
-  if (cfg.backend === 'relay') {
+  if (usesRelayApi(cfg)) {
     for (const acct of hub.all()) {
       const probe = await probeUpstream(resolveTarget(acct.cfg), '/v1/models', acct.cfg);
       // 启动探测同时给 local_only 的静默期一个基线，避免刚起来就再探一次。
       acct.ctx.lastProbeAt = Date.now();
       acct.ctx.lastKnownForwardOk = probe.status === 200 && probe.modelCount > 0;
-      log(`[${acct.key}] relay 初始探测 HTTP ${probe.status}，模型 ${probe.modelCount} 个`);
+      log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}，模型 ${probe.modelCount} 个`);
     }
   }
   if (ctx.shuttingDown) return;

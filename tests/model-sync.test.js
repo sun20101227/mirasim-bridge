@@ -73,5 +73,21 @@ test('stock sub2api catalog fetch must be followed by mapping save and exact rea
       assert.equal(account.credentials.model_mapping['claude-retired'], undefined);
       assert.equal(account.credentials.model_mapping['gpt-5.6-luna'], 'gpt-5.6-luna');
     });
+    await t.test('codex openai account succeeds even when sub2api listModels returns full upstream catalog', async () => {
+      reset();
+      account.platform = 'openai';
+      account.name = 'mirasim-cloud-codex';
+      // sub2api OpenAI GET /accounts/:id/models uses FetchOpenAIAccountModels (full catalog, not just model_mapping).
+      b.s2.listModels = async () => {
+        events.push('readback');
+        return ids.map((id) => ({ id }));
+      };
+      const codexAccount = { key: 'codex', name: 'mirasim-cloud-codex', platform: 'openai', family: 'gpt-' };
+      const result = await b.syncAccountModels(cfg, 103, { beforeWrite: pause, account: codexAccount });
+      assert.deepEqual(result.models, ['gpt-5.6-luna']);
+      assert.deepEqual(account.credentials.model_mapping, { 'gpt-5.6-luna': 'gpt-5.6-luna' });
+      // Re-syncs upstream metadata after updating model_mapping.
+      assert.equal(events.filter((e) => e === 'fetch').length, 2);
+    });
   } finally { Object.assign(b.s2, original); }
 });

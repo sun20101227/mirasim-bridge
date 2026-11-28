@@ -661,117 +661,6 @@ test('a delta before open still starts the stream (open is an optimisation, not 
   assert.deepEqual(out.map((c) => /^event: (\w+)/.exec(c)[1]), ['message_start', 'content_block_start', 'content_block_delta']);
 });
 
-// --- 流式时序 ---------------------------------------------------------------
-// A space turn can sit silent for tens of seconds (agent warm-up, thinking). The
-// SSE stream must open on the host's `streaming` phase, not on the first token, or
-// the client stares at an idle socket; and a comment heartbeat must keep proxies
-// from cutting the connection while it waits.
-
-test('the stream opens on the streaming phase, before the first token', async (t) => {
-  const dir = fsSync.mkdtempSync(pathSync.join(osSync.tmpdir(), 'space-open-'));
-  t.after(() => fsSync.rmSync(dir, { recursive: true, force: true }));
-  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
-  Object.assign(cfg, { backend: 'space', bridge_secret: 's', _config_path: pathSync.join(dir, 'config.json') });
-  cfg.space = { ...cfg.space, node_id: 'space-316be' };
-  cfg.quota.enabled = false; cfg.membership.enabled = false; cfg.keepalive.enabled = false;
-  fsSync.writeFileSync(cfg._config_path, JSON.stringify(cfg));
-  fsSync.writeFileSync(pathSync.join(dir, 'setting.json'), JSON.stringify(createCredential({ access: 'a', refresh: 'r' })));
-
-  const seen = [];
-  cfg._spaceGateway = {
-    getCatalog: async () => [],
-    runTurn: async ({ onDelta, onUpdate }) => {
-      onUpdate?.('phase', 'streaming');          // host says it is working
-      await new Promise((r) => setTimeout(r, 120));
-      seen.push('first-token');
-      onDelta('X');
-      return { text: 'X', phase: 'done', model: 'claude-opus-5-5[1m]', usage: { contextUsedTokens: 10, outputTokens: 1 } };
-    },
-  };
-  cfg._usageStore = { record: async () => {}, query: async () => ({}), setPrice: async () => ({}) };
-
-  const ctx = bridge.newAccountCtx('main');
-  const server = bridge.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2);
-  const base = `http://127.0.0.1:${await openServer(server)}`;
-  t.after(() => shutServer(server));
-
-  const r = await fetch(base + '/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': 's', 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'x' }] }),
-  });
-  const reader = r.body.getReader();
-  const decoder = new TextDecoder();
-  // The first chunk must arrive well before the first token (120ms later).
-  const first = await reader.read();
-  const at = Date.now();
-  const text = decoder.decode(first.value, { stream: true });
-  assert.match(text, /event: message_start/, 'the stream opens before any token exists');
-  assert.equal(seen.length, 0, 'the host had not produced its first token yet');
-  while (!(await reader.read()).done) { /* drain */ }
-  assert.equal(seen.length, 1);
-});
-
-test('MessagesStream.open emits both start events exactly once', () => {
-  const out = [];
-  const s = new MessagesStream('m', (c) => out.push(c));
-  s.coalesceMs = 0;   // count frames: asserts one per delta
-  s.open();
-  s.open();                     // idempotent
-  s.delta('hi');
-  const events = out.map((c) => /^event: (\w+)/.exec(c)[1]);
-  assert.deepEqual(events, ['message_start', 'content_block_start', 'content_block_delta']);
-  assert.equal(events.filter((e) => e === 'message_start').length, 1);
-});
-
-test('a delta before open still starts the stream (open is an optimisation, not a requirement)', () => {
-  const out = [];
-  const s = new MessagesStream('m', (c) => out.push(c));
-  s.coalesceMs = 0;   // count frames: asserts one per delta
-  s.delta('hi');
-  assert.deepEqual(out.map((c) => /^event: (\w+)/.exec(c)[1]), ['message_start', 'content_block_start', 'content_block_delta']);
-});
-
-test('coalescing never loses or reorders text, and finish drains the tail', () => {
-  const out = [];
-  const s = new MessagesStream('m', (c) => out.push(c));
-  const text = () => out.filter((c) => c.includes('text_delta'))
-    .map((c) => JSON.parse(/data: (.*)\n/.exec(c)[1]).delta.text);
-  const tokens = ['He', 'llo', ' ', 'wo', 'rld', '!'];
-  for (const t of tokens) s.delta(t);
-  // Nothing has flushed yet: the frames are buffered, not lost.
-  assert.equal(text().length, 0, 'tokens are buffered, not emitted one frame each');
-  s.finish({ usage: {} });
-  const emitted = text();
-  assert.equal(emitted.join(''), tokens.join(''), 'concatenation is byte-identical');
-  assert.equal(emitted.length, 1, 'one coalesced frame for a burst of tokens');
-});
-
-test('a timer flush emits without waiting for finish', async () => {
-  const out = [];
-  const s = new MessagesStream('m', (c) => out.push(c));
-  s.coalesceMs = 20;
-  s.delta('a');
-  s.delta('b');
-  assert.equal(out.filter((c) => c.includes('text_delta')).length, 0);
-  await new Promise((r) => setTimeout(r, 60));
-  const frames = out.filter((c) => c.includes('text_delta'));
-  assert.equal(frames.length, 1, 'the timer, not finish, produced the frame');
-  assert.equal(JSON.parse(/data: (.*)\n/.exec(frames[0])[1]).delta.text, 'ab');
-  s.finish({ usage: {} });
-});
-
-test('fail() drops the buffer instead of emitting text after an error', () => {
-  const out = [];
-  const s = new MessagesStream('m', (c) => out.push(c));
-  s.delta('partial');
-  s.fail('boom', 'timeout');
-  s.finish({ usage: {} });      // must be a no-op after fail
-  const events = out.map((c) => /^event: (\w+)/.exec(c)?.[1]);
-  assert.equal(events.at(-1), 'error');
-  assert.equal(out.filter((c) => c.includes('text_delta')).length, 0, 'no text after a failure');
-});
-
 test('coalescing never loses or reorders text, and finish drains the tail', () => {
   const out = [];
   const s = new MessagesStream('m', (c) => out.push(c));
@@ -832,10 +721,7 @@ test('the space backend caps in-flight turns below the generic concurrency setti
   assert.throws(() => bridge.validateConfig(cfg), /space\.max_concurrency/);
   cfg.space.max_concurrency = 0;
   assert.throws(() => bridge.validateConfig(cfg), /space\.max_concurrency/);
-  cfg.space.max_concurrency = 0;
-  assert.throws(() => bridge.validateConfig(cfg), /space\.max_concurrency/);
 
-  cfg.space.max_concurrency = 1;
   cfg.space.max_concurrency = 1;
   // The relay backend keeps its own number: this cap is a space property.
   cfg.backend = 'relay';
@@ -904,39 +790,79 @@ test('a finished turn is remembered for reuse only when the feature is on', () =
   assert.equal(ctx.space.reuseSessionKey, 'claude:abc');
 });
 
-test('session reuse is off by default and refused when turns could run in parallel', () => {
-  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
-  cfg.backend = 'space';
-  cfg.space = { ...cfg.space, node_id: 'space-316be' };
-  bridge.validateConfig(cfg);
-  const ctx = bridge.newAccountCtx('main');
+test('concurrent getCatalog calls coalesce onto one frame and reject immediately on disconnect', async () => {
+  await withFakeSocket(async () => {
+    const { gw } = makeGateway();
+    const { socket } = await connectFake(gw);
+    const a = gw.getCatalog();
+    const b = gw.getCatalog();
+    await waitForFrame(socket, 'getCatalog');
+    assert.equal(socket.sent.filter((f) => f.type === 'getCatalog').length, 1, 'concurrent callers share one in-flight frame');
+    socket.push({ type: 'catalog', agent: 'claude', models: [{ id: 'claude-opus-5-5[1m]' }] });
+    const [ra, rb] = await Promise.all([a, b]);
+    assert.deepEqual(ra.map((m) => m.id), ['claude-opus-5-5[1m]']);
+    assert.deepEqual(rb.map((m) => m.id), ['claude-opus-5-5[1m]']);
 
-  assert.equal(bridge.spaceSessionKey(cfg, ctx), null, 'default is a clean session per request');
-  ctx.space = { reuseSessionKey: 'claude:keep' };
-  assert.equal(bridge.spaceSessionKey(cfg, ctx), null, 'a stale key is ignored while reuse is off');
-
-  cfg.space.session_reuse = true;
-  bridge.validateConfig(cfg);
-  assert.equal(bridge.spaceSessionKey(cfg, ctx), 'claude:keep', 'reuse returns the remembered session');
-
-  // Two turns sharing a session receive each other's patch frames: the host
-  // broadcasts per sessionKey with no clientRef, so reuse and parallelism cannot
-  // coexist. Raising the cap must silently disable reuse rather than mix streams.
-  cfg.space.max_concurrency = 2;
-  assert.equal(bridge.spaceSessionKey(cfg, ctx), null, 'reuse is dropped when concurrency allows overlap');
-
-  cfg.space.session_reuse = 'yes';
-  assert.throws(() => bridge.validateConfig(cfg), /space\.session_reuse/);
+    const hanging = gw.getCatalog({ timeoutMs: 5000 });
+    await waitForFrame(socket, 'getCatalog', 2);
+    socket.die(1006, 'dropped');
+    await assert.rejects(hanging, /网关连接中断/);
+  });
 });
 
-test('a finished turn is remembered for reuse only when the feature is on', () => {
+test('space /v1/models, probeUpstream and panel models handle varied shapes, cached fallback and [1m] ids', async (t) => {
+  const dir = fsSync.mkdtempSync(pathSync.join(osSync.tmpdir(), 'space-models-'));
+  t.after(() => fsSync.rmSync(dir, { recursive: true, force: true }));
   const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
-  cfg.backend = 'space';
+  Object.assign(cfg, { backend: 'space', bridge_secret: 's', _config_path: pathSync.join(dir, 'config.json') });
   cfg.space = { ...cfg.space, node_id: 'space-316be' };
+  cfg.constraints.disabled_models = ['deepseek-v4-flash'];
+  cfg.quota.enabled = false; cfg.membership.enabled = false; cfg.keepalive.enabled = false;
+  fsSync.writeFileSync(cfg._config_path, JSON.stringify(cfg));
+  fsSync.writeFileSync(pathSync.join(dir, 'setting.json'), JSON.stringify(createCredential({ access: 'a', refresh: 'r' })));
+
+  let failCatalog = false;
+  const gw = {
+    connected: true,
+    catalog: [{ id: 'claude-opus-5-5[1m]' }, { model_id: 'kimi-k3' }, { name: 'deepseek-v4-flash' }],
+    getCatalog: async () => {
+      if (failCatalog) throw Error('socket busy');
+      return gw.catalog;
+    },
+  };
+  cfg._spaceGateway = gw;
+
+  // probeUpstream must work on space backend (used by health tick and doctor).
+  const probed = await bridge.probeUpstream(bridge.resolveTarget(cfg), '/v1/models', cfg);
+  assert.equal(probed.status, 200);
+  assert.deepEqual(probed.models, ['claude-opus-5-5[1m]', 'kimi-k3']);
+
   const ctx = bridge.newAccountCtx('main');
-  bridge.rememberSpaceSession(cfg, ctx, { sessionKey: 'claude:abc' });
-  assert.equal(ctx.space?.reuseSessionKey, undefined, 'nothing is remembered while reuse is off');
-  cfg.space.session_reuse = true;
-  bridge.rememberSpaceSession(cfg, ctx, { sessionKey: 'claude:abc' });
-  assert.equal(ctx.space.reuseSessionKey, 'claude:abc');
+  const server = bridge.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2);
+  const base = `http://127.0.0.1:${await openServer(server)}`;
+  t.after(() => shutServer(server));
+
+  const live = await fetch(base + '/v1/models', { headers: { 'x-api-key': 's' } });
+  assert.equal(live.status, 200);
+  assert.equal(live.headers.get('x-mirasim-catalog-source'), 'space');
+  assert.deepEqual((await live.json()).data.map((m) => m.id), ['claude-opus-5-5[1m]', 'kimi-k3']);
+
+  // Transient getCatalog failure falls back to the cached space catalog.
+  failCatalog = true;
+  const cached = await fetch(base + '/v1/models', { headers: { 'x-api-key': 's' } });
+  assert.equal(cached.status, 200);
+  assert.equal(cached.headers.get('x-mirasim-catalog-source'), 'space-cache');
+  assert.deepEqual((await cached.json()).data.map((m) => m.id), ['claude-opus-5-5[1m]', 'kimi-k3']);
+
+  // Panel models and model toggle work with space backend and [1m] suffixes.
+  failCatalog = false;
+  const { createPanel } = require('../lib/panel');
+  const panel = createPanel(cfg, ctx, { bridge });
+  t.after(() => panel.close());
+  const rows = await panel.call('models', {});
+  assert.equal(rows[0].source, 'space');
+  assert.deepEqual(rows.map((r) => r.id), ['claude-opus-5-5[1m]', 'kimi-k3', 'deepseek-v4-flash']);
+  const toggled = await panel.call('model', { id: 'claude-opus-5-5[1m]', enabled: false });
+  assert.equal(toggled.saved, true);
+  assert.equal(bridge.isModelAllowed('claude-opus-5-5[1m]', cfg), false);
 });

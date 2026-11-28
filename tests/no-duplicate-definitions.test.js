@@ -15,7 +15,8 @@ const root = path.join(__dirname, '..');
 const FILES = [
   'mirasim-bridge.js', 'lib/panel.js', 'lib/relay.js', 'lib/responses.js', 'lib/roster.js',
   'lib/sse.js', 'lib/usage.js', 'lib/login.js', 'lib/quota.js', 'lib/membership.js',
-  'lib/window-keeper.js', 'scripts/panel-bridge.js', 'scripts/account-login.js',
+  'lib/window-keeper.js', 'lib/space-credit.js', 'lib/space-gateway.js', 'lib/space-messages.js',
+  'scripts/panel-bridge.js', 'scripts/account-login.js',
   'scripts/deployment.js', 'scripts/container-config.js', 'scripts/healthcheck.js',
   'scripts/export-credential.js', 'web/app.js', 'web/modal.js', 'web/undo.js',
 ];
