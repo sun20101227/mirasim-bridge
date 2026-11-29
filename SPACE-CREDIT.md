@@ -86,9 +86,27 @@ node mirasim-bridge.js space-credit space-316be --raw  # 上游原始 JSON
 
 `space-credit` 是只读操作，不抢升级/OAuth 的互斥锁；`space-pool` 会动钱，所以列在写操作里，需要显式确认，并参与互斥。宿主机（`panel-host.py`）与容器内适配器（`panel-bridge.js`）的白名单都已放行。
 
+## 删除空间与转让空间
+
+「运行概览 › 空间额度」每张卡片下有「管理空间」，展开后：
+
+- **删除空间**（仅所有者）：弹窗里必须输入空间名才能确认。云端空间（`kind: managed`）调用 `DELETE /v2/machines/<node>/allocation`，云主机连同工作区、会话、文件一起释放；电脑上的空间调用 `DELETE /v2/machines/<node>/space`。成员和空间余额一起清除，**不能恢复**。
+- **转让空间**（仅所有者）：从成员列表里选一个现有成员，`POST /v2/machines/<node>/owner-transfer {"toUserId": …}`。对方接受前什么都不变，可以「撤回转让」（`DELETE …/owner-transfer`）。对方接受后，空间额度的开关、删除和再转让都归对方，你成为管理员。
+- **接受 / 拒绝**：被转让的账号在同一处看到待处理的转让，`POST …/owner-transfer/accept` 或 `/decline`。
+
+对应管理端操作：
+
+| 操作 | 参数 | 说明 |
+|---|---|---|
+| `space-members` | `{ node }` | 只读：成员列表（`GET …/access`）和待处理的转让 |
+| `space-delete` | `{ node, confirm: true, confirm_name }` | 服务端重新读取空间列表，核对所有者身份和空间名后才删除 |
+| `space-transfer` | `{ node, action: start\|cancel\|accept\|decline, to_user_id?, confirm? }` | `start` 需要 `confirm: true`，接收人必须是该空间现有成员 |
+
+这些写操作只在管理后台开放，桥接器对外的 8787 端口仍然只转发 `/v2` 的读请求。路由与请求体照官方客户端 0.0.850 的调用，只用 access token，不签名。
+
 ## 边界
 
-- **不提供充值、转账、改上限。** 只有 `mode` 和 `prefer` 两个开关开放，因为它们决定"用哪套额度"，不是转移余额。`can.toggle` / `can.set_caps` / `can.transfer` 只作为上游事实透出。
+- **不提供充值、额度转账、改上限、成员增删。** 额度相关只开放 `mode` 和 `prefer` 两个开关（决定"用哪套额度"，不转移余额）；空间管理只开放删除空间和转让所有权。`can.toggle` / `can.set_caps` / `can.transfer` 只作为上游事实透出。
 - **`/v2` 只发 `authorization: Bearer <access token>`**，和官方客户端 `ugn()` 完全一致：不带签名、不带加密信封、不带任何 `x-mirasim-*` 头。2026-11-01 实测确认这条路可用。
 - 切换付费来源会立即影响后续请求的扣费；余额为 0 的空间切过去也不会有额度，页面会提示。
 

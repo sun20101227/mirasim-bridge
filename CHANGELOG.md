@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **新增删除空间和转让空间**（网页后台「运行概览 › 空间额度 › 管理空间」）：所有者可以删除空间（必须输入空间名确认；云端空间走 `DELETE …/allocation`，电脑上的空间走 `DELETE …/space`），也可以把空间转让给一个现有成员（对方接受前可撤回）；被转让的账号可以接受或拒绝。路由与请求体照官方客户端 0.0.850，只用 access token。新增管理端操作 `space-members` / `space-delete` / `space-transfer`，宿主机与容器两层白名单都已放行；8787 对外端口仍只转发 `/v2` 读请求。见 [SPACE-CREDIT.md](SPACE-CREDIT.md)。
 - **修复账号被反复 PAUSE、客户端报 `No available accounts`**：推理请求遇到上游 `403` 时，旧版不看内容就当成凭证失效，清掉设备票据并冷却 30 秒。这 30 秒里该账号的所有请求和健康探测都报 `Mirasim device ticket cooling down`，于是被 PAUSE；sub2api 在多个账号间换号重试同一条请求，几个账号会同时被锁。现在 403 会先读响应体：只有内容指向票据、token、签名或登录时才作废票据，否则保留票据并返回带上游原因的 503（仍不透传 403）。`401` 和控制路由（`/v1/models` 等）的 403 行为不变。
 - 上游 401/403 告警现在附带路径、模型、请求结构摘要、`x-mirasim-error` 和上游错误内容；转发前就失败的请求（例如票据冷却）也会记一行日志。实测上游对「claude agent 但不像 Claude Code 的请求」会回 `403 permission_denied: this client is not supported`，这正是线上 403 的来源。
 - **DeepSeek 带 tools 的请求**：2026-11-29 实测（直连 relay，以及官方客户端 0.0.850 自己的 dsh 会话）上游对任何带非空 `tools` 的 deepseek 请求回 `404 model_unavailable`，与 `max_tokens`、推理参数、`client_version`、User-Agent、agent 都无关；不带工具的请求 200，所以 sub2api 账号测试能通而 dsh 不行。桥接器不再对这类 404 做降级重试（三步降级从不碰 tools，只会每个账号多打 3 次上游），而是一次返回，错误信息说明原因，并带 `x-mirasim-bridge-hint: deepseek-tools-unavailable` 响应头。上游恢复后无需改配置。

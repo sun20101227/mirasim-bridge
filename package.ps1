@@ -34,7 +34,7 @@ $sourceFiles = @(
     'lib/membership.js', 'lib/window-keeper.js', 'tests/membership-window.test.js', 'MEMBERSHIP-WINDOWS.md',
     'lib/usage.js', 'tests/usage.test.js', 'USAGE.md', 'tests/gpt-fidelity.test.js',
     'tests/request-body.test.js', 'docs/archive/UPGRADE-0.8.10.md', 'UPGRADE-0.9.0.md',
-    'lib/roster.js', 'lib/space-credit.js', 'tests/space-credit.test.js', 'SPACE-CREDIT.md', 'WIRE-FORMAT.md', 'tests/latest-mirasim.test.js', 'tests/quota-roster.test.js',
+    'lib/roster.js', 'lib/space-credit.js', 'tests/space-credit.test.js', 'SPACE-CREDIT.md', 'tests/space-manage.test.js', 'WIRE-FORMAT.md', 'tests/latest-mirasim.test.js', 'tests/quota-roster.test.js',
     'tests/design-tokens.test.js', 'tests/a11y-static.test.js', 'tests/reauth.test.js', 'tests/mirasim-adapters.test.js',
     'tests/local-only.test.js', 'SPACE-BACKEND.md', 'tests/space-backend.test.js', 'lib/space-messages.js', 'lib/space-gateway.js', 'tests/official-wire-format.test.js', 'tests/helpers/official-core.js', 'lib/vendor/cc.wasm', 'LOCAL-ONLY.md', 'tests/no-duplicate-definitions.test.js',
     'tests/docker-context.test.js',

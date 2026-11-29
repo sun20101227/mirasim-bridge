@@ -1777,6 +1777,100 @@ async function setSpacePool(cfg, nodeId, { mode, prefer }, { timeoutMs = 15000 }
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Space management: delete a space, hand it to another member.
+// Same calls as the official client (server-main 0.0.850), access token only.
+// ---------------------------------------------------------------------------
+
+const SPACE_REFUSALS = {
+  owner_role_required: '只有空间所有者能这样做',
+  cannot_change_owner: '空间所有者不能被更改',
+  cannot_remove_owner: '空间所有者不能被移除',
+  already_owner: '对方已经是所有者',
+  not_a_collaborator: '对方不是这个空间的成员',
+  'no such access row': '对方不是这个空间的成员',
+  not_org_member: '对方不在这个组织里',
+  unknown_transfer: '没有待处理的转让',
+  no_such_transfer: '没有待处理的转让',
+  transfer_failed: '转让失败',
+  space_closed: '空间已关闭',
+  no_such_space: '找不到这个空间，可能已经删除',
+  machine_disabled: '这个空间已被管理员停用',
+};
+function spaceRefusal(status, body) {
+  const code = isPlainObject(body) && typeof body.error === 'string' ? body.error
+    : isPlainObject(body?.error) && typeof body.error.code === 'string' ? body.error.code : '';
+  const text = SPACE_REFUSALS[code] || (status === 404 ? '空间不存在或接口不可用' : status === 403 ? '没有权限' : '');
+  return `${text || '上游拒绝'}（HTTP ${status}${code ? ` ${code}` : ''}）`;
+}
+
+async function spaceCall(cfg, method, pathname, payload, { timeoutMs = 15000 } = {}) {
+  if (!usesRelayApi(cfg)) throw Error('空间管理需要 backend=relay 或 space');
+  const body = payload === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(payload));
+  const response = await getRelay(cfg).request({ path: pathname, method, body, signal: AbortSignal.timeout(timeoutMs) });
+  const raw = await readStreamText(response);
+  let parsed = null;
+  try { parsed = raw ? JSON.parse(raw) : null; } catch { /* non-JSON refusal */ }
+  return { status: response.statusCode, body: parsed };
+}
+
+const SPACE_USER_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Members of one space plus any pending owner transfer. GET /v2/machines/<node>/access. */
+async function fetchSpaceMembers(cfg, nodeId) {
+  if (!isNodeId(nodeId)) throw Error('节点 ID 无效');
+  const r = await spaceCall(cfg, 'GET', `/v2/machines/${nodeId}/access`);
+  if (r.status !== 200 || !isPlainObject(r.body)) throw Error(`读取成员失败：${spaceRefusal(r.status, r.body)}`);
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : null);
+  const rows = Array.isArray(r.body.access) ? r.body.access : Array.isArray(r.body.members) ? r.body.members : [];
+  const members = rows.filter(isPlainObject).map((m) => ({
+    user_id: str(m.userId ?? m.user_id, 128), name: str(m.name, 128), email: str(m.email, 256), role: str(m.role, 32),
+  })).filter((m) => m.user_id && SPACE_USER_ID.test(m.user_id));
+  const t = isPlainObject(r.body.ownerTransfer) ? r.body.ownerTransfer : null;
+  return {
+    node_id: nodeId,
+    is_owner: r.body.isOwner === true,
+    my_role: str(r.body.myRole, 32),
+    members,
+    owner_transfer: t && typeof t.toUserId === 'string' ? {
+      to_user_id: t.toUserId.slice(0, 128), to_email: str(t.toEmail, 256), from_user_id: str(t.fromUserId, 128),
+      created_at: typeof t.createdAt === 'string' ? t.createdAt : Number.isFinite(t.createdAt) ? new Date(t.createdAt).toISOString() : null,
+    } : null,
+  };
+}
+
+/**
+ * Delete a space. Irreversible: members and the space balance go with it, and for a
+ * cloud space ("managed") the host and its workspaces, sessions and files too.
+ * Cloud spaces are released through /allocation, a computer's space through /space —
+ * the same split the official client makes.
+ */
+async function deleteSpace(cfg, nodeId, kind) {
+  if (!isNodeId(nodeId)) throw Error('节点 ID 无效');
+  const route = kind === 'managed' ? 'allocation' : 'space';
+  const r = await spaceCall(cfg, 'DELETE', `/v2/machines/${nodeId}/${route}`);
+  if (![200, 204].includes(r.status)) throw Error(`删除失败：${spaceRefusal(r.status, r.body)}`);
+  return { node_id: nodeId, deleted: true, via: route };
+}
+
+/**
+ * Owner transfer. The owner offers (start) or withdraws (cancel); the recipient
+ * answers (accept / decline). Nothing changes until the recipient accepts.
+ */
+async function spaceOwnerTransfer(cfg, nodeId, action, toUserId) {
+  if (!isNodeId(nodeId)) throw Error('节点 ID 无效');
+  const base = `/v2/machines/${nodeId}/owner-transfer`;
+  let r;
+  if (action === 'start') {
+    if (typeof toUserId !== 'string' || !SPACE_USER_ID.test(toUserId)) throw Error('接收人 ID 无效');
+    r = await spaceCall(cfg, 'POST', base, { toUserId });
+  } else if (action === 'cancel') r = await spaceCall(cfg, 'DELETE', base);
+  else if (action === 'accept' || action === 'decline') r = await spaceCall(cfg, 'POST', `${base}/${action}`);
+  else throw Error('action 只能是 start / cancel / accept / decline');
+  if (![200, 201, 204].includes(r.status)) throw Error(`转让操作失败：${spaceRefusal(r.status, r.body)}`);
+  return { node_id: nodeId, action, done: true };
+}
+
 /**
  * /v1/model-roster is the relay's own routing table. It keeps answering 200 with
  * the credential while /v1/models is refused for exhausted shared quota, so it is
@@ -5529,4 +5623,4 @@ module.exports = { recentLogs, latencySummary, bumpHistory, recordLatency, bridg
   fetchRoster, classifyUpstreamFailure, summarizeRoster, rosterIds, modelInfo, bareModelId,
   getSpaceGateway, usesRelayApi, spaceSessionKey, rememberSpaceSession, validateSpaceConfig, SPACE_AGENT_BASELINE_TOKENS,
   effectiveConcurrency, effectiveInterval, upstreamConcurrency, validateLocalOnly,
-  summarizeCredit, summarizeNodes, summarizeSpaceLedger, isNodeId, fetchSpaceCredit, spaceCreditPath, setSpacePool, SPACE_POOLS };
+  summarizeCredit, summarizeNodes, summarizeSpaceLedger, isNodeId, fetchSpaceCredit, spaceCreditPath, setSpacePool, SPACE_POOLS, fetchSpaceMembers, deleteSpace, spaceOwnerTransfer };

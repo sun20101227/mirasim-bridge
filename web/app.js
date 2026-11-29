@@ -744,8 +744,94 @@ async function spaceCard(force = false) {
       actions.append(backBtn);
       card.append(actions);
     }
+    card.append(spaceManage(row));
     return card;
   }));
+}
+
+/**
+ * Delete a space, or hand it to another member — the two space-management actions
+ * the official client offers. Both are irreversible or ownership-changing, so each
+ * goes through an explicit dialog; deleting also requires typing the space name.
+ */
+function spaceManage(row) {
+  const label = row.name || row.node_id;
+  const wrap = node('div', '', 'space-manage');
+  const toggle = node('button', '管理空间', 'quiet small');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  const panel = node('div', '', 'space-manage-body');
+  panel.hidden = true;
+  const reload = async () => {
+    const scope = { ...selected };
+    panel.replaceChildren(node('p', '正在读取成员…', 'hint'));
+    let info;
+    try { info = await api('space-members', scoped({ node: row.node_id }, scope), scope.target); }
+    catch (err) { if (sameAccount(scope)) panel.replaceChildren(node('p', `读取成员失败：${err.message}`, 'hint')); return; }
+    if (!sameAccount(scope)) return;
+    const parts = [];
+    const t = info.owner_transfer;
+    if (t) {
+      const who = info.members.find((m) => m.user_id === t.to_user_id);
+      const line = node('div', '', 'row');
+      line.append(node('p', `待对方接受：转让给 ${who?.name || who?.email || t.to_email || t.to_user_id}`, 'hint'));
+      const act = (text, action, tone) => {
+        const btn = node('button', text, tone || 'quiet small'); btn.type = 'button';
+        btn.addEventListener('click', guarded(async () => {
+          if (action !== 'cancel' && !await ask({ title: action === 'accept' ? `接受「${label}」的转让？` : `拒绝「${label}」的转让？`,
+            message: action === 'accept' ? '接受后你成为所有者：空间额度的开关、删除空间和转让都归你。' : '对方仍是所有者。', confirmLabel: text })) return;
+          await api('space-transfer', scoped({ node: row.node_id, action }, scope), scope.target);
+          notice(action === 'cancel' ? '已撤回转让' : action === 'accept' ? `已接受，你现在是「${label}」的所有者` : '已拒绝转让');
+          spacesCache.at = 0; await spaceCard(true);
+        }));
+        return btn;
+      };
+      if (info.is_owner) line.append(act('撤回转让', 'cancel'));
+      else line.append(act('接受', 'accept', 'small'), act('拒绝', 'decline'));
+      parts.push(line);
+    }
+    if (info.is_owner && !t) {
+      const others = info.members.filter((m) => m.role !== 'owner');
+      if (!others.length) parts.push(node('p', '空间里没有其他成员；先邀请成员才能转让。', 'hint'));
+      for (const m of others) {
+        const line = node('div', '', 'row');
+        line.append(node('span', `${m.name || m.email || m.user_id}${m.role ? ` · ${m.role}` : ''}`));
+        const btn = node('button', '转让给 TA', 'quiet small'); btn.type = 'button';
+        btn.addEventListener('click', guarded(async () => {
+          if (!await ask({ title: `把「${label}」转让给 ${m.name || m.email || m.user_id}？`,
+            message: '对方接受后，空间额度的开关、删除空间和转让都归对方，你成为管理员。对方接受前可以撤回。',
+            confirmLabel: '发起转让', tone: 'danger' })) return;
+          await api('space-transfer', scoped({ node: row.node_id, action: 'start', to_user_id: m.user_id, confirm: true }, scope), scope.target);
+          notice(`已向 ${m.name || m.email || m.user_id} 发起转让，等待对方接受`);
+          await reload();
+        }));
+        line.append(btn);
+        parts.push(line);
+      }
+    }
+    if (row.owner) {
+      const del = node('button', '删除空间', 'danger small'); del.type = 'button';
+      del.addEventListener('click', guarded(async () => {
+        if (!await ask({ title: `删除「${label}」？`,
+          message: row.kind === 'managed'
+            ? '云端空间会被释放：里面的工作区、会话和文件、成员以及空间余额一起清除，不能恢复。'
+            : '这台电脑的空间会被删除：成员和空间余额一起清除，不能恢复。',
+          confirmLabel: '删除空间', tone: 'danger', requireTyped: label })) return;
+        await api('space-delete', scoped({ node: row.node_id, confirm: true, confirm_name: label }, scope), scope.target);
+        notice(`「${label}」已删除`);
+        spacesCache.at = 0; await spaceCard(true);
+      }));
+      parts.push(del);
+    } else if (!t) parts.push(node('p', '只有所有者能删除或转让这个空间。', 'hint'));
+    panel.replaceChildren(...parts);
+  };
+  toggle.addEventListener('click', guarded(async () => {
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+    if (!panel.hidden) await reload();
+  }));
+  wrap.append(toggle, panel);
+  return wrap;
 }
 async function overview() {
   const read = beginRead('overview');
