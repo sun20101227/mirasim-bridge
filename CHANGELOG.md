@@ -1,5 +1,11 @@
 # 变更记录
 
+## 0.9.15 — 2026-11-29
+
+- DeepSeek 转译遇到上游 `404 model_unavailable` 时，优先尝试保留推理配置并降低输出预算。成功响应通过 `X-Mirasim-Bridge-Fallback` 标明应用的步骤。
+- Chat Completions 和 Responses 转译共用 SSE 解码与终止检查，修复中文跨分片乱码和断流误报成功。
+- 转译路径对无法兑现的会话引用和结构化输出要求返回明确的 400 错误。
+
 ## 0.9.14 — 2026-11-29（OpenAI 转译请求遇上游 `404 model_unavailable` 自动参数降级重试）
 - **新增转译路径 `404 model_unavailable` 三级自愈降级**：当 `/v1/chat/completions` 或 `/v1/responses` 转译到 Mirasim `/v1/messages` 收到上游 `404 model_unavailable` 时，按顺序尝试：
   1. 若带 `output_config`（非 `off`）且缺 `thinking`，补齐 `thinking: { type: "adaptive" }` 重试；

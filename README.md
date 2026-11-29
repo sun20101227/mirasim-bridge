@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.14**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.15**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.15**：DeepSeek 转译遇到模型不可用时，先压低输出预算并保留推理配置，成功响应会标明应用的降级步骤。修复流式中文乱码和上游断流时误报完成。
 
 **0.9.14**：针对 OpenAI → Mirasim `/v1/messages` 转译请求遇到上游 `404 model_unavailable`（如 `deepseek-harness` 带 `output_config`/`max_tokens=128000` 触发上游路由拒收而 `"hi"` 可正常 200），增加三级自动降级重试（依次尝试补齐 `thinking.type=adaptive` → 降级 `max_tokens=8192` → 移除 `output_config/thinking`），命中即直接返回 200 并记录命中的降级步，避免上游 404 触发 sub2api 30 分钟冷却。
 
