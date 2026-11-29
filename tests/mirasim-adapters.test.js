@@ -297,6 +297,68 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
   assert.equal(respParsed.output[0].content[0].text, 'hello from ds');
 });
 
+test('translated /v1/chat/completions auto-heals upstream 404 model_unavailable caused by effort or high max_tokens', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-404-heal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const attempts = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/device/session') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ ticket: 'tkt_heal', expiresIn: 600 }));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      attempts.push(body);
+      // Reject output_config or max_tokens > 8192 with Mirasim's exact 404 model_unavailable.
+      if (body.output_config || body.thinking || body.max_tokens > 8192) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { code: 'model_unavailable', message: '该模型当前不可用', type: 'invalid_request_error' } }));
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg_healed', model: 'deepseek-flash', stop_reason: 'end_turn', content: [{ type: 'text', text: 'healed ok' }], usage: { input_tokens: 5, output_tokens: 2 } }));
+    });
+  });
+  const origin = `http://127.0.0.1:${await listen(server)}`;
+  t.after(() => close(server));
+  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
+  cfg.constraints.disabled_models = [];
+  fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify({
+    type: 'mirasim', access_token: 'access-heal', refresh_token: 'refresh-heal',
+    device_private_key: crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }),
+    expired: new Date(Date.now() + 3600000).toISOString(),
+  }));
+  const ctx = bridge.newAccountCtx('heal');
+  const app = bridge.createBridgeServer(cfg, ctx, 'secret', 2);
+  const port = await listen(app);
+  t.after(async () => {
+    await close(app);
+    await ctx.usageStore?.queue?.catch(() => {});
+  });
+
+  const data = JSON.stringify({
+    model: 'deepseek-flash', stream: false, max_completion_tokens: 128000, reasoning_effort: 'high',
+    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object' } } }],
+  });
+  const res = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST',
+      headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
+      (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
+    req.on('error', reject); req.end(data);
+  });
+  assert.equal(res.status, 200, res.body);
+  assert.equal(JSON.parse(res.body).choices[0].message.content, 'healed ok');
+  assert.equal(attempts.length, 4, 'initial + thinking.adaptive + strip effort + clamp max_tokens=8192');
+  assert.equal(attempts[1].thinking?.type, 'adaptive');
+  assert.equal(attempts[2].output_config, undefined);
+  assert.equal(attempts[3].max_tokens, 8192);
+  assert.equal(attempts[3].tools[0].name, 'bash', 'tools preserved across fallback');
+});
+
 // ---------------------------------------------------------------------------
 // Roster parsing
 // ---------------------------------------------------------------------------

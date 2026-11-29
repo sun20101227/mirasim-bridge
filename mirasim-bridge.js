@@ -37,7 +37,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.13';
+const VERSION = '0.9.14';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -3180,6 +3180,41 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       return res.end(buf);
     }
   }
+  let prefetchedErrorText = null;
+  if (upRes.statusCode === 404 && translatedFrom && cleanBody) {
+    let errText = await readStreamText(upRes);
+    const tryFallback = async (label, mutate) => {
+      if (upRes.statusCode !== 404 || !/model_unavailable/i.test(errText)) return;
+      if (!mutate()) return;
+      warn(`${acctTag} 上游 404 model_unavailable（${label}），自动降级重试 model=${cleanBody.model}`);
+      upRes = await sendOnce(Buffer.from(JSON.stringify(cleanBody)));
+      if (upRes.statusCode === 404) errText = await readStreamText(upRes);
+      else errText = null;
+    };
+    try {
+      await tryFallback('补齐 thinking.type=adaptive', () => {
+        if (!cleanBody.output_config || cleanBody.thinking || cleanBody.output_config.effort === 'off') return false;
+        cleanBody.thinking = { type: 'adaptive' };
+        return true;
+      });
+      await tryFallback('移除 output_config/thinking', () => {
+        if (!cleanBody.output_config && !cleanBody.thinking) return false;
+        delete cleanBody.output_config;
+        delete cleanBody.thinking;
+        return true;
+      });
+      await tryFallback('降级 max_tokens=8192', () => {
+        if (!(cleanBody.max_tokens > 8192)) return false;
+        cleanBody.max_tokens = 8192;
+        return true;
+      });
+    } catch (err) {
+      invalidateTarget();
+      countErr();
+      return fail503(res, `upstream error: ${err.code || err.message}`);
+    }
+    if (upRes.statusCode === 404) prefetchedErrorText = errText;
+  }
   const status = upRes.statusCode;
   ctx.lastUpstreamAt = Date.now();   // 任何上游交互都算活动：local_only 静默期由此重新计时
   if (status >= 200 && status < 300) {
@@ -3248,7 +3283,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   // --- /v1/messages / /v1/responses / /v1/chat/completions 的其他 4xx:缓冲下来记失败日志,再原样回客户端 ---
   // relay 的报错不指名字段,不留载荷根本没法排。4xx body 都很小,缓冲无压力。
   if (status >= 400 && status < 500 && status !== 429 && (wirePath === '/v1/messages' || isResponses || isChatCompletions)) {
-    const text = await readStreamText(upRes);
+    const text = prefetchedErrorText !== null ? prefetchedErrorText : await readStreamText(upRes);
     if (status === 400 && /credit balance/i.test(text)) {
       if (cfg.backoff?.enabled) {
         ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
@@ -3264,13 +3299,14 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       const msg = j?.error?.message || j?.message || '';
       summary = [code, msg].filter(Boolean).join(': ').slice(0, 180);
     } catch { summary = text.replace(/\s+/g, ' ').trim().slice(0, 180); }
+    const toolNames = Array.isArray(cleanBody?.tools) ? cleanBody.tools.map((t) => t?.name).filter(Boolean).slice(0, 6).join(',') : '';
     const shape = cleanBody ? [
       `keys=[${Object.keys(cleanBody).join(',')}]`,
       `stream=${Boolean(cleanBody.stream)}`,
       `max=${cleanBody.max_tokens ?? '-'}`,
       `sys=${Array.isArray(cleanBody.system) ? cleanBody.system.length : (cleanBody.system ? 1 : 0)}`,
       `msgs=${Array.isArray(cleanBody.messages) ? cleanBody.messages.length : 0}`,
-      `tools=${Array.isArray(cleanBody.tools) ? cleanBody.tools.length : 0}`,
+      `tools=${Array.isArray(cleanBody.tools) ? cleanBody.tools.length : 0}${toolNames ? `(${toolNames})` : ''}`,
       cleanBody.tool_choice ? `tc=${cleanBody.tool_choice.type || 'custom'}` : null,
       cleanBody.output_config?.effort ? `effort=${cleanBody.output_config.effort}` : null,
       req.headers['user-agent'] ? `in_ua=${String(req.headers['user-agent']).slice(0, 48)}` : null,

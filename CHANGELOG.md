@@ -1,5 +1,13 @@
 # 变更记录
 
+## 0.9.14 — 2026-11-29（OpenAI 转译请求遇上游 `404 model_unavailable` 自动参数降级重试）
+- **新增转译路径 `404 model_unavailable` 三级自愈降级**：当 `/v1/chat/completions` 或 `/v1/responses` 转译到 Mirasim `/v1/messages` 收到上游 `404 model_unavailable` 时，按顺序尝试：
+  1. 若带 `output_config`（非 `off`）且缺 `thinking`，补齐 `thinking: { type: "adaptive" }` 重试；
+  2. 若仍 404，移除 `output_config` 与 `thinking` 重试；
+  3. 若仍 404 且 `max_tokens > 8192`，将 `max_tokens` 降为 `8192` 重试。
+  任一步成功即无缝返回 200，避免 404 透传给 sub2api 触发 30 分钟冷却；每步均记 `WARN` 日志，且在最终 4xx 摘要中补充工具名列表便于继续定位。
+- 在 `tests/mirasim-adapters.test.js` 新增 `404 model_unavailable` 自动降级重试端到端回归测试。
+
 ## 0.9.13 — 2026-11-29（清理转译路径 OpenAI 请求头、修正 DeepSeek effort 映射与 4xx 结构诊断日志）
 - **清理 OpenAI → `/v1/messages` 转译路径的出站请求头**：不再向 Mirasim `/v1/messages` 透传 `dsh`/OpenAI 客户端的 `user-agent`、`openai-*`、`anthropic-beta` 等非必要请求头，统一只发送标准 `content-type`、`anthropic-version`、`accept` 与 `accept-encoding`。
 - **按模型族规范 `reasoning_effort` 映射**：`lib/openai-messages.js` 新增 `mapEffortForModel()`，将 `deepseek-*` 的 `reasoning_effort` 规范到 Mirasim 支持的 `off`/`low`/`high`/`max`（如 `medium → low`、`none → off`、`xhigh/ultra → max`），`glm-*`/`kimi-*` 规范到 `low`/`high`/`max`。
