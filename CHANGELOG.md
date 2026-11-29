@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.13 — 2026-11-29（清理转译路径 OpenAI 请求头、修正 DeepSeek effort 映射与 4xx 结构诊断日志）
+- **清理 OpenAI → `/v1/messages` 转译路径的出站请求头**：不再向 Mirasim `/v1/messages` 透传 `dsh`/OpenAI 客户端的 `user-agent`、`openai-*`、`anthropic-beta` 等非必要请求头，统一只发送标准 `content-type`、`anthropic-version`、`accept` 与 `accept-encoding`。
+- **按模型族规范 `reasoning_effort` 映射**：`lib/openai-messages.js` 新增 `mapEffortForModel()`，将 `deepseek-*` 的 `reasoning_effort` 规范到 Mirasim 支持的 `off`/`low`/`high`/`max`（如 `medium → low`、`none → off`、`xhigh/ultra → max`），`glm-*`/`kimi-*` 规范到 `low`/`high`/`max`。
+- **修复多账号转发日志归属并增强 4xx 诊断摘要**：修正 `handleProxy` 中 `ctx.accountKey` 拼写错误为 `ctx.key`；上游返回 4xx 时在单行 `WARN` 中记录不含提示词的请求结构摘要（`keys`、`stream`、`max_tokens`、`sys`、`msgs`、`tools`、`tool_choice`、`effort`、`in_ua`），方便立刻定位上游拒绝原因。
+
 ## 0.9.12 — 2026-11-29（关闭默认本地冷却、放行默认 DeepSeek 模型与修复注册反复停号）
 - **默认关闭桥接器本地冷却/退避（`backoff.enabled: false`）**：上游返回 `429`/`529` 或健康探测遇到 `credit_exhausted_shared` 时默认不再把账号锁进本地退避或 3600s 探测冷却（仍对重复告警做 10 分钟日志节流，额度恢复后下一个健康周期立即恢复）；显式开启 `backoff.enabled: true` 时保留原有本地退避与探测冷却，并修正 `Retry-After` 未受 `backoff.max_sec` 封顶的问题。
 - **默认清空 `constraints.disabled_models`（`[]`）**：不再默认本地禁用 `deepseek-flash`、`deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`，避免未手动放行的托管账号被桥接器本地 400 拦截。

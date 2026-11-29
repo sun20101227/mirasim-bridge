@@ -235,7 +235,8 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
     const res = await new Promise((resolve, reject) => {
       const data = JSON.stringify(obj);
       const req = http.request({ host: '127.0.0.1', port, path: p, method: 'POST',
-        headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
+        headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data),
+          'user-agent': 'dsh-cli/1.0', 'openai-beta': 'responses=v1', 'anthropic-beta': 'context-1m-2025-08-07' } },
         (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
       req.on('error', reject); req.end(data);
     });
@@ -245,12 +246,16 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
 
   // 1. Streaming /v1/chat/completions (dsh path) -> /v1/messages -> OpenAI chat.completion.chunk SSE
   const chatStream = await post('/v1/chat/completions', {
-    model: 'deepseek-flash', stream: true,
+    model: 'deepseek-flash', stream: true, reasoning_effort: 'medium',
     messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }],
     tools: [{ type: 'function', function: { name: 'bash', description: 'run', parameters: { type: 'object' } } }],
   });
   assert.equal(chatStream.status, 200, chatStream.body);
   assert.equal(hits[0].url, '/v1/messages', 'DeepSeek chat/completions must route to Mirasim /v1/messages');
+  assert.equal(hits[0].headers['openai-beta'], undefined, 'translated request must strip OpenAI headers');
+  assert.equal(hits[0].headers['anthropic-beta'], undefined, 'translated request must strip client anthropic-beta');
+  assert.equal(hits[0].headers['user-agent'], undefined, 'translated request must strip client user-agent');
+  assert.equal(hits[0].body.output_config?.effort, 'low', 'DeepSeek medium reasoning_effort maps to valid low rung');
   assert.equal(hits[0].body.system[0].text, 'be brief');
   assert.equal(hits[0].body.tools[0].name, 'bash');
   assert.match(chatStream.body, /"reasoning_content":"hmm"/);

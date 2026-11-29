@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.12**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.13**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.13**：修复 OpenAI → Mirasim `/v1/messages` 协议转译请求携带客户端 OpenAI/dsh 请求头的问题（转译路径改发干净的 Anthropic Messages 标准头，不透传 `user-agent`/`openai-*`/`anthropic-beta` 等）；按 Mirasim 模型族规范 `reasoning_effort` 映射（`deepseek-*` 映射至 `off`/`low`/`high`/`max`，避免发出不兼容的 `medium`）；修复转发告警日志里账号名恒显示 `[main]` 的 typo（改为真实 `ctx.key`），并在上游 4xx 告警中附带不含提示词的请求结构摘要（keys/stream/max_tokens/tools/effort/ua）以便一键定位上游拒绝字段。
 
 **0.9.12**：默认关闭桥接器本地冷却/退避（`backoff.enabled: false`，避免上游 429/529 或探测限流把账号锁在本地冷却期）并清空默认 `disabled_models`（不再默认禁用 `deepseek-flash` 等 DeepSeek 模型）；修复 `cmdRegister()` 在 `group_ids` 含已删除分组（HTTP 404 `group not found`）时每 5 分钟先把既有账号置为暂停再报错失败的 bug（改为 `sync_models: false` 不预暂停既有账号，遇到 404 分组自动保留 sub2api 当前分组继续完成更新）；补齐转发 4xx / 本地拒绝的控制台日志并兼容无 `/v1` 前缀路径，修复 `lib/openai-messages.js` 中 `/v1/responses` 流式转译在 thinking 块后的 `output_index` 跳号并补齐 `output_text.done` / `function_call_arguments.done` 事件。
 

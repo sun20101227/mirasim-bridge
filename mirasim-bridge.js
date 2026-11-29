@@ -37,7 +37,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.12';
+const VERSION = '0.9.13';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -2981,7 +2981,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   }
 
   const pathname = String(req.url || '').split('?')[0].replace(/\/+$/, '') || '/';
-  const acctTag = `[${ctx.accountKey || 'main'}]`;
+  const acctTag = `[${ctx.key || 'main'}]`;
   let upstreamPath = req.url;
   if (pathname === '/backend-api/codex/responses' || pathname === '/backend-api/codex/responses/compact') {
     upstreamPath = req.url.replace('/backend-api/codex/', '/v1/');
@@ -3122,6 +3122,10 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     headers.authorization = 'Bearer ' + target.token;
   }
   if (translatedFrom) {
+    // Translated OpenAI -> Mirasim /v1/messages requests must not leak OpenAI/dsh client headers
+    // (such as user-agent, openai-*, anthropic-beta, x-stainless-*) onto the Messages relay.
+    for (const k of Object.keys(headers)) delete headers[k];
+    headers['content-type'] = 'application/json';
     headers['anthropic-version'] = '2023-06-01';
     headers.accept = translatedStream ? 'text/event-stream' : 'application/json';
   } else if (isResponses) {
@@ -3260,7 +3264,18 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       const msg = j?.error?.message || j?.message || '';
       summary = [code, msg].filter(Boolean).join(': ').slice(0, 180);
     } catch { summary = text.replace(/\s+/g, ' ').trim().slice(0, 180); }
-    warn(`${acctTag} 上游 ${status} ${pathname}${translatedFrom ? ` (→${wirePath})` : ''} model=${cleanBody?.model || '-'}：${summary || '(空响应)'}`);
+    const shape = cleanBody ? [
+      `keys=[${Object.keys(cleanBody).join(',')}]`,
+      `stream=${Boolean(cleanBody.stream)}`,
+      `max=${cleanBody.max_tokens ?? '-'}`,
+      `sys=${Array.isArray(cleanBody.system) ? cleanBody.system.length : (cleanBody.system ? 1 : 0)}`,
+      `msgs=${Array.isArray(cleanBody.messages) ? cleanBody.messages.length : 0}`,
+      `tools=${Array.isArray(cleanBody.tools) ? cleanBody.tools.length : 0}`,
+      cleanBody.tool_choice ? `tc=${cleanBody.tool_choice.type || 'custom'}` : null,
+      cleanBody.output_config?.effort ? `effort=${cleanBody.output_config.effort}` : null,
+      req.headers['user-agent'] ? `in_ua=${String(req.headers['user-agent']).slice(0, 48)}` : null,
+    ].filter(Boolean).join(' ') : '';
+    warn(`${acctTag} 上游 ${status} ${pathname}${translatedFrom ? ` (→${wirePath})` : ''} model=${cleanBody?.model || '-'}${shape ? ` [${shape}]` : ''}：${summary || '(空响应)'}`);
     logFailure(cfg, {
       status, ua: req.headers['user-agent'] ?? null,
       sent: truncLog(cleanBody ?? '(非JSON,未解析)'), upstream: truncLog(text),
