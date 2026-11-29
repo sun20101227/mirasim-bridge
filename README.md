@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.11**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.12**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.12**：默认关闭桥接器本地冷却/退避（`backoff.enabled: false`，避免上游 429/529 或探测限流把账号锁在本地冷却期）并清空默认 `disabled_models`（不再默认禁用 `deepseek-flash` 等 DeepSeek 模型）；修复 `cmdRegister()` 在 `group_ids` 含已删除分组（HTTP 404 `group not found`）时每 5 分钟先把既有账号置为暂停再报错失败的 bug（改为 `sync_models: false` 不预暂停既有账号，遇到 404 分组自动保留 sub2api 当前分组继续完成更新）；补齐转发 4xx / 本地拒绝的控制台日志并兼容无 `/v1` 前缀路径，修复 `lib/openai-messages.js` 中 `/v1/responses` 流式转译在 thinking 块后的 `output_index` 跳号并补齐 `output_text.done` / `function_call_arguments.done` 事件。
 
 **0.9.11**：新增 OpenAI ↔ Mirasim Messages 协议适配层（`lib/openai-messages.js`）——对 Mirasim 上游只走 `/v1/messages` 的系列（`deepseek-*`、`claude-*`、`glm-*`、`kimi-*`），收到 `POST /v1/chat/completions` 或 `POST /v1/responses` 时自动翻译为 `/v1/messages`（带 `x-mirasim-agent: dsh` 等正确标识）并将流式 SSE / 非流式 JSON（含思维链 `reasoning_content`、工具调用 `tool_calls`/`function_call` 与 `usage`）转回 OpenAI 格式，彻底修复 `dsh` / sub2api OpenAI 账号调用 `deepseek-flash` 报上游 `404 model_unavailable` 的问题；`gpt-*` 保持原生直传。
 

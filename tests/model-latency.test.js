@@ -5,9 +5,11 @@ const http = require('node:http');
 const { TerminalEvents } = require('../lib/sse');
 const b = require('../mirasim-bridge');
 
-test('DeepSeek failing IDs disabled by default with explicit opt-in; Kimi defaults preserve caller controls', () => {
+test('DeepSeek models allowed by default with explicit opt-out; Kimi defaults preserve caller controls', () => {
   const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
-  for (const id of ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']) assert.equal(b.isModelAllowed(id, cfg), false);
+  assert.deepEqual(cfg.constraints.disabled_models, []);
+  for (const id of ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp']) assert.equal(b.isModelAllowed(id, cfg), true);
+  cfg.constraints.disabled_models = ['deepseek-flash']; assert.equal(b.isModelAllowed('deepseek-flash', cfg), false);
   cfg.constraints.disabled_models = []; assert.equal(b.isModelAllowed('deepseek-flash', cfg), true);
   const body = () => ({ model: 'kimi-k3', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 64 });
   assert.equal(b.sanitizeMessagesRequest(body(), cfg).body.output_config.effort, 'low');

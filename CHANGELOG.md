@@ -1,5 +1,11 @@
 # 变更记录
 
+## 0.9.12 — 2026-11-29（关闭默认本地冷却、放行默认 DeepSeek 模型与修复注册反复停号）
+- **默认关闭桥接器本地冷却/退避（`backoff.enabled: false`）**：上游返回 `429`/`529` 或健康探测遇到 `credit_exhausted_shared` 时默认不再把账号锁进本地退避或 3600s 探测冷却（仍对重复告警做 10 分钟日志节流，额度恢复后下一个健康周期立即恢复）；显式开启 `backoff.enabled: true` 时保留原有本地退避与探测冷却，并修正 `Retry-After` 未受 `backoff.max_sec` 封顶的问题。
+- **默认清空 `constraints.disabled_models`（`[]`）**：不再默认本地禁用 `deepseek-flash`、`deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`，避免未手动放行的托管账号被桥接器本地 400 拦截。
+- **修复 `cmdRegister()` 遇到已删除分组（HTTP 404 `group not found`）时每 5 分钟强行停号的 Bug**：`sub2api.sync_models: false` 时更新既有账号不再先调用 `setSchedulable(false)`；若带 `group_ids` 的 `PUT` 返回 404，自动记录告警并跳过 `group_ids` 保留 sub2api 侧现有分组完成注册更新。
+- **补齐转发错误可见性与 `/v1/responses` 转译细节**：为本地 400 与上游 4xx（覆盖 `/v1/messages`、`/v1/responses`、`/v1/chat/completions`）补充单行 `WARN` 日志，兼容无 `/v1` 前缀的入站路径；修复 `lib/openai-messages.js` 中 `pipeMessagesToResponses` 在 `thinking` 块之后 `output_index` 跳号的问题，补发 `response.output_text.done` / `response.function_call_arguments.done` 事件，并对空 `messages` 做兜底。
+
 ## 0.9.11 — 2026-11-29（修复 `dsh` / OpenAI 端点调用 DeepSeek 等模型报上游 404）
 - **新增 `lib/openai-messages.js` 协议转换层**（对齐 `cpa-plugin-mirasim` 的 `selectWireFormat`）：Mirasim 上游仅在 `/v1/messages` 上路由 `deepseek-*`、`claude-*`、`glm-*`、`kimi-*`。当桥接器在 `/v1/chat/completions` 或 `/v1/responses` 收到这些系列模型时，自动翻译请求到 Mirasim 的 `/v1/messages`（复用完整清洗、采样剥离、CC 注入与 `x-mirasim-agent` 标记），并将流式 SSE / 非流式 JSON 响应（含正文、`reasoning_content`、`tool_calls`/`function_call`、`finish_reason` 与 `usage`）完整转回 OpenAI 格式。
 - `gpt-*` 模型保持原生 `/v1/responses` 与 `/v1/chat/completions` 零改动透传。

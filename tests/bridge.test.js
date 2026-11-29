@@ -155,15 +155,23 @@ test('HTTP forwarding and cancellation', { timeout: 15000 }, async (t) => {
     await t.test('credit exhaustion cannot become permanent account auth error', async () => {
       mode = 'credit';
       assert.equal((await call('/v1/messages', payload)).status, 503);
-      assert.ok(ctx.backoffUntil > Date.now()); ctx.backoffUntil = 0;
+      assert.equal(ctx.backoffUntil, 0, 'backoff disabled by default does not lock out requests');
+      cfg.backoff.enabled = true;
+      assert.equal((await call('/v1/messages', payload)).status, 503);
+      assert.ok(ctx.backoffUntil > Date.now());
+      ctx.backoffUntil = 0; cfg.backoff.enabled = false;
     });
-    await t.test('Retry-After respected, requests suppressed during cooldown', async () => {
+    await t.test('Retry-After respected when backoff.enabled=true, no local cooldown by default', async () => {
       mode = 'rate';
+      assert.equal((await call()).status, 429);
+      assert.equal(ctx.backoffUntil, 0, 'local cooldown disabled by default');
+      cfg.backoff.enabled = true;
       assert.equal((await call()).status, 429);
       assert.ok(ctx.backoffUntil - Date.now() > 119000);
       const before = calls;
       assert.equal((await call()).status, 503);
-      assert.equal(calls, before); ctx.backoffUntil = 0;
+      assert.equal(calls, before);
+      ctx.backoffUntil = 0; cfg.backoff.enabled = false;
     });
     await t.test('no response headers times out and releases concurrency', async () => {
       mode = 'hang';
@@ -209,8 +217,9 @@ test('model diagnostics require a completed response with visible text', () => {
   assert.equal(summary('{"error":{"message":"no upstream available"}}', 503).error, 'no upstream available');
   assert.equal(summary(JSON.stringify({ type: 'message', content: [{ type: 'text', text: 'OK' }], stop_reason: 'end_turn' })).ok, true);
   const cfg = config();
-  for (const model of ['claude-test', 'gpt-test', 'deepseek-test', 'kimi-k3']) assert.equal(b.isModelAllowed(model, cfg), true);
-   assert.equal(b.isModelAllowed('deepseek-flash', cfg), false);
+  for (const model of ['claude-test', 'gpt-test', 'deepseek-test', 'deepseek-flash', 'kimi-k3']) assert.equal(b.isModelAllowed(model, cfg), true);
+  cfg.constraints.disabled_models = ['deepseek-flash'];
+  assert.equal(b.isModelAllowed('deepseek-flash', cfg), false);
   cfg.constraints.model_filter = '^claude-';
   assert.equal(b.isModelAllowed('gpt-test', cfg), false); // Preserve explicit existing overrides.
 });

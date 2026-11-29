@@ -60,6 +60,7 @@
     "upstream_idle_timeout_ms": 300000
   },
   "backoff": {
+    "enabled": false,
     "on_429_sec": 60,
     "on_529_sec": 30,
     "max_sec": 600
@@ -69,11 +70,7 @@
     "model_filter": "",
     "model_block": "",
     "default_max_tokens": 8192,
-    "disabled_models": [
-      "deepseek-flash",
-      "deepseek-v4-flash",
-      "deepseek-v4-flash-vision-exp"
-    ],
+    "disabled_models": [],
     "kimi_default_effort": "low",
     "gpt_default_effort": "high",
     "adaptive_effort": false,

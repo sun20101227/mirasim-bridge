@@ -78,18 +78,21 @@ test('shared-quota refusal keeps the account reachable via roster and names the 
   await b.fetchRoster(cfg, ctx);
   assert.equal(seen.filter((p) => p === '/v1/model-roster').length, before, 'roster is TTL-cached');
 
-  // Health tick: probe fails, but the failure is recorded and the roster is read.
+  // Health tick (default backoff.enabled=false): probe fails, roster is read, no 3600s cooldown lockout.
   ctx.sm = null;
   await b.accountHealthTick({ key: 'main', cfg, ctx }, { tickCount: 1, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
   assert.equal(ctx.lastProbeFailure.kind, 'quota');
   assert.equal(ctx.lastProbeFailure.retry_after_sec, 3600);
   assert.ok(ctx.roster, 'roster cached even while /v1/models is refused');
   assert.equal(ctx.lastHealthy, false, 'a quota-exhausted account must not report healthy');
-  assert.ok(ctx.probeCooldownUntil > Date.now() + 3000 * 1000, 'quota refusal enters retry-after probe cooldown');
+  assert.equal(ctx.probeCooldownUntil, 0, 'backoff.enabled=false does not lock account into probe cooldown');
 
-  // Second health tick inside cooldown must NOT hammer /v1/models again.
-  const modelsCallsBefore = seen.filter((p) => p === '/v1/models').length;
+  // When backoff.enabled=true, quota refusal enters retry-after probe cooldown and skips next tick.
+  cfg.backoff.enabled = true;
   await b.accountHealthTick({ key: 'main', cfg, ctx }, { tickCount: 2, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.ok(ctx.probeCooldownUntil > Date.now() + 3000 * 1000, 'quota refusal enters retry-after probe cooldown when backoff.enabled=true');
+  const modelsCallsBefore = seen.filter((p) => p === '/v1/models').length;
+  await b.accountHealthTick({ key: 'main', cfg, ctx }, { tickCount: 3, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
   assert.equal(seen.filter((p) => p === '/v1/models').length, modelsCallsBefore, 'health tick skips /v1/models during quota cooldown');
   assert.equal(ctx.counters.probe_cooldown_skipped, 1);
 });
@@ -142,23 +145,34 @@ test('dead refresh token suppresses 30s health probes and auto-recovers when set
   assert.equal(modelHits, 1, 'fresh credential resumes normal health probe');
 });
 
-test('ScheduleState logs include account label and cmdRegister reports missing sub2api group on 404', async (t) => {
+test('ScheduleState logs include account label and cmdRegister preserves groups on 404 without pausing existing account', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-reg-404-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let pausedCalls = 0;
+  const putBodies = [];
   const server = http.createServer((req, res) => {
-    req.resume();
-    res.setHeader('content-type', 'application/json');
-    if (req.method === 'GET' && req.url.startsWith('/api/v1/admin/accounts?')) {
-      return res.end(JSON.stringify({ code: 0, data: { items: [{ id: 103, name: 'mira-broken', platform: 'anthropic', type: 'apikey', credentials: {} }], total: 1 } }));
-    }
-    if (req.method === 'POST' && req.url === '/api/v1/admin/accounts/103/schedulable') {
-      return res.end(JSON.stringify({ code: 0, data: {} }));
-    }
-    if (req.method === 'PUT' && req.url === '/api/v1/admin/accounts/103') {
-      res.writeHead(404);
-      return res.end(JSON.stringify({ code: 404, message: 'group not found' }));
-    }
-    res.writeHead(404); res.end(JSON.stringify({ code: 404, message: 'not found' }));
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'GET' && req.url.startsWith('/api/v1/admin/accounts?')) {
+        return res.end(JSON.stringify({ code: 0, data: { items: [{ id: 103, name: 'mira-broken', platform: 'anthropic', type: 'apikey', credentials: {} }], total: 1 } }));
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/admin/accounts/103/schedulable') {
+        pausedCalls++;
+        return res.end(JSON.stringify({ code: 0, data: {} }));
+      }
+      if (req.method === 'PUT' && req.url === '/api/v1/admin/accounts/103') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        putBodies.push(body);
+        if (body.group_ids) {
+          res.writeHead(404);
+          return res.end(JSON.stringify({ code: 404, message: 'group not found' }));
+        }
+        return res.end(JSON.stringify({ code: 0, data: { id: 103 } }));
+      }
+      res.writeHead(404); res.end(JSON.stringify({ code: 404, message: 'not found' }));
+    });
   });
   const origin = `http://127.0.0.1:${await listen(server)}`;
   t.after(() => close(server));
@@ -167,10 +181,14 @@ test('ScheduleState logs include account label and cmdRegister reports missing s
   Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
   cfg.sub2api = { ...cfg.sub2api, base_url: origin, admin_api_key: 'k', account_name: 'mira-broken', group_ids: [15], manage_existing_groups: true };
 
-  await assert.rejects(
-    b.cmdRegister(cfg, { flags: {} }, b.managedAccounts(cfg)[0], { tag: 'broken-acct' }),
-    (err) => err.message.includes('group not found') && err.message.includes('group_ids [15]'),
-  );
+  const reg = await b.cmdRegister(cfg, { flags: {} }, b.managedAccounts(cfg)[0], { tag: 'broken-acct' });
+  assert.equal(reg.id, 103);
+  assert.equal(reg.reachable, true);
+  assert.equal(pausedCalls, 0, 'existing account must not be paused during register when sync_models=false');
+  assert.equal(putBodies.length, 2, 'retries PUT without group_ids after 404 group not found');
+  assert.deepEqual(putBodies[0].group_ids, [15]);
+  assert.equal(putBodies[1].group_ids, undefined);
+  assert.ok(b.recentLogs(50).some((line) => line.includes('[broken-acct]') && line.includes('group_ids [15]')));
 
   const sm = new b.ScheduleState(cfg, 103, '[broken-acct] (id=103)');
   await sm.pause('测试暂停');

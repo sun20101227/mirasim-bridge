@@ -277,7 +277,9 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
   });
   assert.equal(respStream.status, 200, respStream.body);
   assert.equal(hits[2].url, '/v1/messages', 'DeepSeek /v1/responses must route to Mirasim /v1/messages');
+  assert.match(respStream.body, /event: response\.output_item\.added[\s\S]*"output_index":0/, 'thinking block must not shift text output_index off 0');
   assert.match(respStream.body, /event: response\.output_text\.delta/);
+  assert.match(respStream.body, /event: response\.output_text\.done/);
   assert.match(respStream.body, /event: response\.completed/);
 
   // 4. Non-streaming /v1/responses -> /v1/messages -> OpenAI response JSON
@@ -362,8 +364,9 @@ test('[1m] suffix passes through while every local match uses the bare id', () =
   // A disabled model stays disabled in either spelling.
   const blocked = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
   blocked.constraints.model_block = '^claude-opus-5-5$';
+  blocked.constraints.disabled_models = ['deepseek-v4-flash'];
   assert.equal(bridge.isModelAllowed('claude-opus-5-5[1m]', blocked), false);
-  assert.equal(bridge.isModelAllowed('deepseek-v4-flash[1m]', cfg), false, 'disabled_models matches the bare id');
+  assert.equal(bridge.isModelAllowed('deepseek-v4-flash[1m]', blocked), false, 'disabled_models matches the bare id');
   // No suffix, no note.
   assert.equal(bridge.sanitizeMessagesRequest({ model: 'claude-opus-5-5', messages: [msg('user', 'hi')], max_tokens: 10 }, cfg).notes.includes('model_1m_suffix'), false);
 });

@@ -37,7 +37,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.11';
+const VERSION = '0.9.12';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -140,8 +140,9 @@ const DEFAULT_CONFIG = {
     upstream_idle_timeout_ms: 300000,
     kimi_max_concurrency: 1,
   },
-  // 上游报错后的退避。目的是不制造错误风暴——被自动风控扫到的多是错误率，不是总量。
-  backoff: { on_429_sec: 60, on_529_sec: 30, max_sec: 600 },
+  // 上游报错后的本地退避/冷却。默认关闭（enabled=false），避免把可恢复账号长时间锁在本地冷却里；
+  // 需要本地退避防错误风暴时可显式开启 enabled=true。
+  backoff: { enabled: false, on_429_sec: 60, on_529_sec: 30, max_sec: 600 },
   // 上游（relay）不写在任何文档里的请求体约束，踩中一律回同一句含混的 400
   // "The request was rejected as invalid."。约束目录见 DESIGN.md §1.2。
   constraints: {
@@ -154,7 +155,7 @@ const DEFAULT_CONFIG = {
     default_max_tokens: 8192,   // max_tokens 缺失 / 0 / 负数时回落到这个值
     // 这是本地调度策略，不是上游目录。空数组意味着上游目录中的模型全部可见；
     // 上游暂时无容量的型号仍会在页面标为“已发现”，可单独停用而不丢失目录信息。
-    disabled_models: ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'],
+    disabled_models: [],
     kimi_default_effort: 'low',
     gpt_default_effort: 'high', // Responses only; explicit effort/history controls take priority.
     // relay 只对 Claude 模型强制要求 Claude Code 身份提示词（2026-09-26 实测：Kimi 不带也 200，
@@ -332,7 +333,8 @@ function validateConfig(cfg) {
   for (const [name, value, max] of positive) {
     if (!Number.isInteger(value) || value <= 0 || value > max) throw new Error(`配置 ${name} 必须是 1..${max} 的整数`);
   }
-  for (const value of [cfg.health.min_dwell_sec, ...Object.values(cfg.backoff)]) {
+  if (typeof cfg.backoff.enabled !== 'boolean') throw new Error('backoff.enabled 必须是布尔值');
+  for (const value of [cfg.health.min_dwell_sec, cfg.backoff.on_429_sec, cfg.backoff.on_529_sec, cfg.backoff.max_sec]) {
     if (!Number.isFinite(value) || value < 0) throw new Error('退避/驻留时间必须是非负数');
   }
   if (!Array.isArray(cfg.keepalive.respawn_backoff_sec) || !cfg.keepalive.respawn_backoff_sec.length
@@ -2979,9 +2981,12 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   }
 
   const pathname = String(req.url || '').split('?')[0].replace(/\/+$/, '') || '/';
+  const acctTag = `[${ctx.accountKey || 'main'}]`;
   let upstreamPath = req.url;
   if (pathname === '/backend-api/codex/responses' || pathname === '/backend-api/codex/responses/compact') {
     upstreamPath = req.url.replace('/backend-api/codex/', '/v1/');
+  } else if (['/responses', '/responses/compact', '/chat/completions', '/messages', '/messages/count_tokens', '/models'].includes(pathname)) {
+    upstreamPath = '/v1' + req.url;
   }
   let wirePath = upstreamPath.split('?')[0].replace(/\/+$/, '');
   const isResponses = wirePath === '/v1/responses' || wirePath === '/v1/responses/compact';
@@ -2998,6 +3003,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     spaceRoute = spaceCreditPath(wirePath);
     if (!(control || isSpaceCredit ? req.method === 'GET'
         : req.method === 'POST' && (isResponses || isChatCompletions || ['/v1/messages', '/v1/messages/count_tokens'].includes(wirePath)))) {
+      warn(`${acctTag} 本地拒绝 400 ${req.method} ${pathname}（不支持的路径）`);
       return fail400(res, { message: '直连模式支持 Messages、GPT Responses/compact、Chat Completions（透传），以及 models/limits/model-roster/space-credit' });
     }
     // Match the signed path exactly, including requests ending with a slash.
@@ -3032,6 +3038,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
         const { body: cleaned, notes, error } = sanitizeMessagesRequest(translated.body, cfg, { roster: ctx.roster || null });
         if (error) {
           countErr();
+          warn(`${acctTag} 本地拒绝 400 ${pathname} model=${original.model}：${error.message || error.code || 'invalid'}`);
           return fail400(res, error);
         }
         for (const n of notes) ctx.counters.sanitized[n] = (ctx.counters.sanitized[n] || 0) + 1;
@@ -3045,6 +3052,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
         outBody = Buffer.from(JSON.stringify(cleaned));
       } catch (err) {
         countErr();
+        warn(`${acctTag} 协议转换拒绝 400 ${pathname} model=${original.model}：${err.message}`);
         return fail400(res, { message: err.message });
       }
     }
@@ -3062,7 +3070,10 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       responsesStream = normalized.downstreamStream;
       cleanBody = normalized.body;
       outBody = Buffer.from(JSON.stringify(cleanBody));
-    } catch (err) { return fail400(res, { message: err.message }); }
+    } catch (err) {
+      warn(`${acctTag} 本地拒绝 400 ${pathname}：${err.message}`);
+      return fail400(res, { message: err.message });
+    }
   }
   if (req.method === 'POST' && wirePath === '/v1/messages/count_tokens') {
     let parsed;
@@ -3152,8 +3163,11 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       ctx.counters.sampling_retried++;
     } else {
       if (/credit balance/i.test(firstError)) {
-        ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
+        if (cfg.backoff?.enabled) {
+          ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
+        }
         countErr();
+        warn(`${acctTag} 上游 400 credit balance —— 转为 503`);
         return fail503(res, 'upstream credit unavailable');
       }
       countErr();
@@ -3174,18 +3188,31 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     invalidateTarget();
     countErr();
     upRes.resume();
-    warn(`上游 ${status} —— token 可能已失效，作废缓存并返回 503`);
+    warn(`${acctTag} 上游 ${status} —— token 可能已失效，作废缓存并返回 503`);
     // 进程活着不等于凭证活着：通知保活器，连续达到阈值它会主动重启会话
     if (ctx.keepalive && target.is_keepalive) ctx.keepalive.noteUpstreamAuthFail();
     return fail503(res, `upstream auth failed (${status}); token invalidated`);
   }
+
+  const applyRateBackoff = (st, headersObj) => {
+    if (!cfg.backoff?.enabled) {
+      warn(`${acctTag} 上游 ${st}（本地冷却已关闭，直接透传）`);
+      return;
+    }
+    const sec = st === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
+    const retryAfter = String(headersObj?.['retry-after'] || '');
+    const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
+    const waitSec = cfg.backoff.max_sec > 0 ? Math.min(Math.max(sec, retrySec), cfg.backoff.max_sec) : Math.max(sec, retrySec);
+    if (waitSec > 0) ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + waitSec * 1000);
+    warn(`${acctTag} 上游 ${st} —— 本地退避 ${Math.round(waitSec)}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
+  };
 
   // --- GET /v1/models on relay: fallback to /v1/model-roster on 429/5xx ---
   // Mirasim's /v1/models returns 429 credit_exhausted_shared when the personal shared
   // pool is exhausted, while /v1/model-roster continues answering 200 with the routable
   // catalog. Falling back keeps reverse-proxy clients and sub2api model sync working
   // without tripping an hour-long backoff on a read-only catalog lookup.
-  if (req.method === 'GET' && pathname === '/v1/models' && target.relay && (status === 429 || status >= 500)) {
+  if (req.method === 'GET' && wirePath === '/v1/models' && target.relay && (status === 429 || status >= 500)) {
     const text = await readStreamText(upRes);
     const roster = await fetchRoster(cfg, ctx).catch(() => null);
     const allIds = roster ? rosterIds(roster) : [];
@@ -3205,36 +3232,35 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       });
       return res.end(out);
     }
-    if (status === 429 || status === 529) {
-      const sec = status === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
-      const retryAfter = String(upRes.headers['retry-after'] || '');
-      const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
-      ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + Math.max(Math.min(sec, cfg.backoff.max_sec), retrySec) * 1000);
-      warn(`上游 ${status} —— 本地退避 ${sec}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
-    }
+    if (status === 429 || status === 529) applyRateBackoff(status, upRes.headers);
     countErr();
     const buf = Buffer.from(text, 'utf8');
     res.writeHead(status, mergedHeaders(upRes.headers, { 'content-length': buf.length }));
     return res.end(buf);
   }
 
-  if (status === 429 || status === 529) {
-    const sec = status === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
-    const retryAfter = String(upRes.headers['retry-after'] || '');
-    const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
-    ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + Math.max(Math.min(sec, cfg.backoff.max_sec), retrySec) * 1000);
-    warn(`上游 ${status} —— 本地退避 ${sec}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
-  }
+  if (status === 429 || status === 529) applyRateBackoff(status, upRes.headers);
 
-  // --- /v1/messages 的其他 4xx:缓冲下来记失败日志,再原样回客户端 ---
+  // --- /v1/messages / /v1/responses / /v1/chat/completions 的其他 4xx:缓冲下来记失败日志,再原样回客户端 ---
   // relay 的报错不指名字段,不留载荷根本没法排。4xx body 都很小,缓冲无压力。
-  if (status >= 400 && status < 500 && status !== 429 && (pathname === '/v1/messages' || isResponses)) {
+  if (status >= 400 && status < 500 && status !== 429 && (wirePath === '/v1/messages' || isResponses || isChatCompletions)) {
     const text = await readStreamText(upRes);
     if (status === 400 && /credit balance/i.test(text)) {
-      ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
+      if (cfg.backoff?.enabled) {
+        ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
+      }
       countErr();
+      warn(`${acctTag} 上游 400 credit balance —— 转为 503`);
       return fail503(res, 'upstream credit unavailable');
     }
+    let summary = '';
+    try {
+      const j = JSON.parse(text);
+      const code = j?.error?.code || j?.error?.type || j?.code || '';
+      const msg = j?.error?.message || j?.message || '';
+      summary = [code, msg].filter(Boolean).join(': ').slice(0, 180);
+    } catch { summary = text.replace(/\s+/g, ' ').trim().slice(0, 180); }
+    warn(`${acctTag} 上游 ${status} ${pathname}${translatedFrom ? ` (→${wirePath})` : ''} model=${cleanBody?.model || '-'}：${summary || '(空响应)'}`);
     logFailure(cfg, {
       status, ua: req.headers['user-agent'] ?? null,
       sent: truncLog(cleanBody ?? '(非JSON,未解析)'), upstream: truncLog(text),
@@ -3249,7 +3275,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   // --- GET /v1/models：按白名单/黑名单过滤 ---
   // sub2api sync-upstream 注册进账号模型列表的就是这份响应；放进去一个实际不可路由
   // （或本地禁用）的模型，sub2api 就会把对应的用户请求送过来吃 400。
-  if (req.method === 'GET' && pathname === '/v1/models' && status === 200) {
+  if (req.method === 'GET' && wirePath === '/v1/models' && status === 200) {
     const text = await readStreamText(upRes);
     try {
       const j = JSON.parse(text);
@@ -4349,9 +4375,8 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
         const reason = t.relay.needsReauth()?.reason || 'refresh_rejected';
         warn(`${tag} 登录已失效（${reason}），已暂停自动探测，请在控制台重新登录或更新凭证`);
       }
-    } else if (ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) {
-      // Respect upstream retry-after (e.g. 429 credit_exhausted_shared / 3600s) instead of
-      // hammering /v1/models and flooding logs every 30 seconds.
+    } else if (cfg.backoff?.enabled && ctx.probeCooldownUntil && Date.now() < ctx.probeCooldownUntil) {
+      // Respect upstream retry-after (e.g. 429 credit_exhausted_shared / 3600s) when backoff is enabled.
       forwardOk = false;
       ctx.lastKnownForwardOk = false;
       ctx.counters.probe_cooldown_skipped = (ctx.counters.probe_cooldown_skipped || 0) + 1;
@@ -4367,23 +4392,34 @@ async function accountHealthTick(acct, { tickCount, withSub2api, args, recheckEv
       if (forwardOk) {
         ctx.lastProbeFailure = null;
         ctx.probeCooldownUntil = 0;
+        ctx.quotaWarnedAt = 0;
         ctx.reauthWarnedAt = 0;
       } else if (probe.failure) {
         // Quota exhaustion is an account-level fact, not a dead credential: keep
         // the account registered and say why, instead of a bare "probe failed".
         ctx.lastProbeFailure = probe.failure;
         if (probe.failure.kind === 'quota') {
-          const waitMs = quotaProbeCooldownMs(probe.failure);
-          ctx.probeCooldownUntil = Date.now() + waitMs;
-          warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
-            + (probe.failure.retry_after_sec ? `，上游要求 ${probe.failure.retry_after_sec}s 后重试` : '')
-            + `（已进入探测冷却 ${Math.round(waitMs / 1000)}s，期间不再每轮探测）`);
+          if (cfg.backoff?.enabled) {
+            const waitMs = quotaProbeCooldownMs(probe.failure);
+            ctx.probeCooldownUntil = Date.now() + waitMs;
+            warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
+              + (probe.failure.retry_after_sec ? `，上游要求 ${probe.failure.retry_after_sec}s 后重试` : '')
+              + `（已进入探测冷却 ${Math.round(waitMs / 1000)}s，期间不再每轮探测）`);
+          } else {
+            ctx.probeCooldownUntil = 0;
+            if (!ctx.quotaWarnedAt || Date.now() - ctx.quotaWarnedAt >= 10 * 60 * 1000) {
+              ctx.quotaWarnedAt = Date.now();
+              warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}（本地冷却已关闭，按常规间隔继续探测）`);
+            }
+          }
           // The roster still answers while inference is refused; it proves the
           // relay and credential are alive and supplies the routable model list.
           const roster = await fetchRoster(cfg, ctx);
           if (roster) {
             ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
-            log(`${tag} 个人/共享额度耗尽，改用 /v1/model-roster 确认可达（${rosterIds(roster).length} 个可路由模型）`);
+            if (cfg.backoff?.enabled || ctx.counters.roster_fallback === 1) {
+              log(`${tag} 个人/共享额度耗尽，改用 /v1/model-roster 确认可达（${rosterIds(roster).length} 个可路由模型）`);
+            }
           }
         } else {
           warn(`${tag} 健康探测失败 HTTP ${probe.failure.status} ${probe.failure.detail || probe.failure.kind}`
@@ -4529,12 +4565,19 @@ async function cmdServe(cfg, args) {
       acct.ctx.lastKnownForwardOk = probe.status === 200 && probe.modelCount > 0;
       if (target?.relay) acct.ctx.lastRelayEpoch = target.relay.epoch;
       if (probe.failure?.kind === 'quota') {
-        const waitMs = quotaProbeCooldownMs(probe.failure);
         acct.ctx.lastProbeFailure = probe.failure;
-        acct.ctx.probeCooldownUntil = Date.now() + waitMs;
         const roster = await fetchRoster(acct.cfg, acct.ctx);
-        log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}（${probe.failure.detail || 'quota'}，冷却 ${Math.round(waitMs / 1000)}s）`
-          + (roster ? `，roster 可路由模型 ${rosterIds(roster).length} 个` : ''));
+        if (acct.cfg.backoff?.enabled) {
+          const waitMs = quotaProbeCooldownMs(probe.failure);
+          acct.ctx.probeCooldownUntil = Date.now() + waitMs;
+          log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}（${probe.failure.detail || 'quota'}，冷却 ${Math.round(waitMs / 1000)}s）`
+            + (roster ? `，roster 可路由模型 ${rosterIds(roster).length} 个` : ''));
+        } else {
+          acct.ctx.probeCooldownUntil = 0;
+          acct.ctx.quotaWarnedAt = Date.now();
+          log(`[${acct.key}] ${acct.cfg.backend} 初始探测 HTTP ${probe.status}（${probe.failure.detail || 'quota'}，本地冷却已关闭）`
+            + (roster ? `，roster 可路由模型 ${rosterIds(roster).length} 个` : ''));
+        }
       } else if (target?.relay?.needsReauth?.()) {
         acct.ctx.reauthWarnedAt = Date.now();
         warn(`[${acct.key}] ${acct.cfg.backend} 初始探测失败：登录已失效（${target.relay.needsReauth()?.reason || 'refresh_rejected'}），已暂停自动探测，请在控制台重新登录`);
@@ -4649,7 +4692,7 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg), { tag = '' } =
 
   if (existing) {
     id = existing.id;
-    await s2.setSchedulable(cfg, id, false);
+    if (cfg.sub2api.sync_models) await s2.setSchedulable(cfg, id, false);
     log(`${prefix}已存在账号 id=${id}，执行更新`);
     const patch = {
       credentials: { ...(existing.credentials || {}), api_key: cfg.bridge_secret || 'no-auth', base_url: baseUrl },
@@ -4661,9 +4704,12 @@ async function cmdRegister(cfg, args, account = mainAccount(cfg), { tag = '' } =
       await s2.updateAccount(cfg, id, patch);
     } catch (err) {
       if (patch.group_ids && /HTTP 404/.test(err.message)) {
-        throw new Error(`${err.message} — group_ids [${groupIds}] 可能包含 sub2api 中不存在或已删除的分组，请运行 groups 核对并修正配置`);
+        warn(`${prefix}${err.message} — group_ids [${groupIds}] 在 sub2api 中不存在或已删除，已保留账号当前分组继续更新`);
+        delete patch.group_ids;
+        await s2.updateAccount(cfg, id, patch);
+      } else {
+        throw err;
       }
-      throw err;
     }
     log(`${prefix}账号已更新`);
   } else {
