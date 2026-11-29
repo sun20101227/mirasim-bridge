@@ -74,7 +74,12 @@
     "kimi_default_effort": "low",
     "gpt_default_effort": "high",
     "adaptive_effort": false,
-    "adaptive_default_effort": ""
+    "adaptive_default_effort": "",
+    "translation_fallbacks": [
+      "adaptive-thinking",
+      "max-tokens-8192",
+      "remove-reasoning"
+    ]
   },
   "keepalive": {
     "enabled": true,

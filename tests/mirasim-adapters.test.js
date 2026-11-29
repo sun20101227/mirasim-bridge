@@ -306,17 +306,32 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
   assert.equal(JSON.parse(unsupported.body).error.param, 'previous_response_id');
   assert.equal(hits.length, 4, 'unsupported request must not consume an upstream turn');
 
+  // Without tools the 404 fallback ladder still applies.
+  const noTools = await post('/v1/chat/completions', {
+    model: 'deepseek-flash', stream: true, max_completion_tokens: 128000, reasoning_effort: 'high',
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(noTools.status, 200, noTools.body);
+  assert.equal(noTools.headers['x-mirasim-bridge-fallback'], 'adaptive-thinking, max-tokens-8192');
+  assert.match(noTools.body, /data: \[DONE\]/);
+  assert.deepEqual(hits.slice(4).map(hit => hit.body.max_tokens), [128000, 128000, 8192]);
+  assert.equal(hits.at(-1).body.output_config.effort, 'high');
+
+  // DeepSeek with tools: relay refuses tool-bearing requests (live 2026-11-29), and the
+  // ladder never touches tools, so no retries — one upstream call, an explanatory error.
+  const before = hits.length;
   const dsh = await post('/v1/chat/completions', {
     model: 'deepseek-flash', stream: true, max_completion_tokens: 128000, reasoning_effort: 'high',
     messages: [{ role: 'user', content: 'hi' }],
     tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object' } } }],
   });
-  assert.equal(dsh.status, 200, dsh.body);
-  assert.equal(dsh.headers['x-mirasim-bridge-fallback'], 'adaptive-thinking, max-tokens-8192');
-  assert.match(dsh.body, /data: \[DONE\]/);
-  assert.deepEqual(hits.slice(4).map(hit => hit.body.max_tokens), [128000, 128000, 8192]);
-  assert.equal(hits.at(-1).body.output_config.effort, 'high');
-  assert.equal(hits.at(-1).body.tools[0].name, 'bash');
+  assert.equal(dsh.status, 404, dsh.body);
+  assert.equal(hits.length, before + 1, 'no fallback retries for deepseek + tools');
+  assert.equal(dsh.headers['x-mirasim-bridge-fallback'], undefined);
+  assert.equal(dsh.headers['x-mirasim-bridge-hint'], 'deepseek-tools-unavailable');
+  const err = JSON.parse(dsh.body).error;
+  assert.equal(err.code, 'model_unavailable');
+  assert.match(err.message, /tools/);
 
 });
 
@@ -383,6 +398,9 @@ test('translated /v1/responses lowers max_tokens before dropping DeepSeek reason
   Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
   cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
   cfg.constraints.disabled_models = [];
+  // Sequential requests below: usage accounting finishes after the response ends,
+  // so keep headroom above the default concurrency gate of 2.
+  cfg.forward.max_concurrency = 8;
   fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify({
     type: 'mirasim', access_token: 'access-heal', refresh_token: 'refresh-heal',
     device_private_key: crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }),
@@ -399,14 +417,33 @@ test('translated /v1/responses lowers max_tokens before dropping DeepSeek reason
   const data = JSON.stringify({
     model: 'deepseek-flash', stream: false, max_output_tokens: 128000, reasoning: { effort: 'high' },
     instructions: 'sys', input: 'hi',
-    tools: [{ type: 'function', name: 'bash', parameters: { type: 'object' } }],
   });
-  const res = await new Promise((resolve, reject) => {
+  const send = () => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path: '/v1/responses', method: 'POST',
       headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
       (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body })); });
     req.on('error', reject); req.end(data);
   });
+
+  // Disabled: the upstream 404 reaches the client untouched, one upstream attempt.
+  cfg.constraints.translation_fallbacks = [];
+  const off = await send();
+  assert.equal(off.status, 404, off.body);
+  assert.match(off.body, /model_unavailable/);
+  assert.equal(off.headers['x-mirasim-bridge-fallback'], undefined);
+  assert.equal(attempts.length, 1);
+
+  // Only the non-truncating step enabled: it is tried, the 8192 cap is not.
+  cfg.constraints.translation_fallbacks = ['adaptive-thinking'];
+  const partial = await send();
+  assert.equal(partial.status, 404, partial.body);
+  assert.equal(attempts.length, 3);
+  assert.equal(attempts[2].thinking?.type, 'adaptive');
+  assert.equal(attempts[2].max_tokens, 128000);
+
+  attempts.length = 0;
+  cfg.constraints.translation_fallbacks = bridge.DEFAULT_CONFIG.constraints.translation_fallbacks.slice();
+  const res = await send();
   assert.equal(res.status, 200, res.body);
   assert.equal(JSON.parse(res.body).output[0].content[0].text, 'healed ok');
   assert.equal(res.headers['x-mirasim-bridge-fallback'], 'adaptive-thinking, max-tokens-8192');
@@ -414,7 +451,83 @@ test('translated /v1/responses lowers max_tokens before dropping DeepSeek reason
   assert.equal(attempts[1].thinking?.type, 'adaptive');
   assert.equal(attempts[2].max_tokens, 8192);
   assert.equal(attempts[2].output_config.effort, 'high');
-  assert.equal(attempts[2].tools[0].name, 'bash', 'tools preserved across fallback');
+});
+
+test('probe-shape isolates the request field that makes the relay refuse', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-probe-shape-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = [];
+  const sse = (text) => [
+    ['message_start', { type: 'message_start', message: { id: 'msg_p', type: 'message', role: 'assistant', model: 'deepseek-flash', content: [], usage: { input_tokens: 3, output_tokens: 0 } } }],
+    ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }],
+    ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+    ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }],
+    ['message_stop', { type: 'message_stop' }],
+  ].map(([e, d]) => 'event: ' + e + '\ndata: ' + JSON.stringify(d) + '\n\n').join('');
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/device/session') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ ticket: 'tkt_probe', expiresIn: 600 }));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      seen.push(body);
+      // The rule under test: this relay refuses any request that carries tools.
+      if (Array.isArray(body.tools) && body.tools.length) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { code: 'model_unavailable', message: 'not available', type: 'invalid_request_error' } }));
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(sse('hello'));
+    });
+  });
+  const origin = 'http://127.0.0.1:' + await listen(server);
+  t.after(() => close(server));
+  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
+  cfg.constraints.disabled_models = [];
+  cfg.constraints.translation_fallbacks = [];
+  cfg.forward.max_concurrency = 8;
+  fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify({
+    type: 'mirasim', access_token: 'access-probe', refresh_token: 'refresh-probe',
+    device_private_key: crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }),
+    expired: new Date(Date.now() + 3600000).toISOString(),
+  }));
+  const ctx = bridge.newAccountCtx('probe');
+  const app = bridge.createBridgeServer(cfg, ctx, 'secret', 8);
+  const port = await listen(app);
+  t.after(async () => { await close(app); await ctx.usageStore?.queue?.catch(() => {}); });
+  cfg.listen = { host: '127.0.0.1', port };
+
+  const write = process.stdout.write;
+  process.stdout.write = () => true;
+  let result;
+  try { result = await bridge.cmdProbeShape(cfg, { _: ['probe-shape'], flags: { json: true, 'gap-ms': '0' } }); }
+  finally { process.stdout.write = write; process.exitCode = 0; }
+  const byName = Object.fromEntries(result.rows.map((r) => [r.variant, r]));
+  for (const ok of ['base', '+system', '+max_tokens=128000', '+thinking/effort', 'all-but-tools', 'chat:system']) {
+    assert.equal(byName[ok].ok, true, ok + ': ' + JSON.stringify(byName[ok]));
+  }
+  for (const bad of ['+tools', 'system+tools', 'all-but-system', 'all', 'chat:system+tools']) {
+    assert.equal(byName[bad].ok, false, bad);
+    assert.equal(byName[bad].status, 404);
+    assert.match(byName[bad].error, /model_unavailable/);
+  }
+  assert.match(result.verdict, /\+tools/);
+  assert.ok(seen.every((b) => JSON.stringify(b.messages).includes('hi')), 'every probe is a one-line hi');
+  assert.equal(seen.length, 11);
+
+  const one = await (async () => {
+    process.stdout.write = () => true;
+    try { return await bridge.cmdProbeShape(cfg, { _: [], flags: { json: true, 'gap-ms': '0', only: 'base' } }); }
+    finally { process.stdout.write = write; process.exitCode = 0; }
+  })();
+  assert.deepEqual(one.rows.map((r) => r.variant), ['base']);
+  await assert.rejects(bridge.cmdProbeShape(cfg, { _: [], flags: { only: 'nope' } }), /--only/);
 });
 
 // ---------------------------------------------------------------------------

@@ -2,47 +2,7 @@
 
 把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.15**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
 
-**0.9.15**：DeepSeek 转译遇到模型不可用时，先压低输出预算并保留推理配置，成功响应会标明应用的降级步骤。修复流式中文乱码和上游断流时误报完成。
-
-**0.9.14**：针对 OpenAI → Mirasim `/v1/messages` 转译请求遇到上游 `404 model_unavailable`（如 `deepseek-harness` 带 `output_config`/`max_tokens=128000` 触发上游路由拒收而 `"hi"` 可正常 200），增加三级自动降级重试（依次尝试补齐 `thinking.type=adaptive` → 降级 `max_tokens=8192` → 移除 `output_config/thinking`），命中即直接返回 200 并记录命中的降级步，避免上游 404 触发 sub2api 30 分钟冷却。
-
-**0.9.13**：修复 OpenAI → Mirasim `/v1/messages` 协议转译请求携带客户端 OpenAI/dsh 请求头的问题（转译路径改发干净的 Anthropic Messages 标准头，不透传 `user-agent`/`openai-*`/`anthropic-beta` 等）；按 Mirasim 模型族规范 `reasoning_effort` 映射（`deepseek-*` 映射至 `off`/`low`/`high`/`max`，避免发出不兼容的 `medium`）；修复转发告警日志里账号名恒显示 `[main]` 的 typo（改为真实 `ctx.key`），并在上游 4xx 告警中附带不含提示词的请求结构摘要（keys/stream/max_tokens/tools/effort/ua）以便一键定位上游拒绝字段。
-
-**0.9.12**：默认关闭桥接器本地冷却/退避（`backoff.enabled: false`，避免上游 429/529 或探测限流把账号锁在本地冷却期）并清空默认 `disabled_models`（不再默认禁用 `deepseek-flash` 等 DeepSeek 模型）；修复 `cmdRegister()` 在 `group_ids` 含已删除分组（HTTP 404 `group not found`）时每 5 分钟先把既有账号置为暂停再报错失败的 bug（改为 `sync_models: false` 不预暂停既有账号，遇到 404 分组自动保留 sub2api 当前分组继续完成更新）；补齐转发 4xx / 本地拒绝的控制台日志并兼容无 `/v1` 前缀路径，修复 `lib/openai-messages.js` 中 `/v1/responses` 流式转译在 thinking 块后的 `output_index` 跳号并补齐 `output_text.done` / `function_call_arguments.done` 事件。
-
-**0.9.11**：新增 OpenAI ↔ Mirasim Messages 协议适配层（`lib/openai-messages.js`）——对 Mirasim 上游只走 `/v1/messages` 的系列（`deepseek-*`、`claude-*`、`glm-*`、`kimi-*`），收到 `POST /v1/chat/completions` 或 `POST /v1/responses` 时自动翻译为 `/v1/messages`（带 `x-mirasim-agent: dsh` 等正确标识）并将流式 SSE / 非流式 JSON（含思维链 `reasoning_content`、工具调用 `tool_calls`/`function_call` 与 `usage`）转回 OpenAI 格式，彻底修复 `dsh` / sub2api OpenAI 账号调用 `deepseek-flash` 报上游 `404 model_unavailable` 的问题；`gpt-*` 保持原生直传。
-
-**0.9.10**：移除 `/v1/responses` 与 `/v1/responses/compact` 对 `gpt-` 模型前缀的本地硬拦截，允许 `deepseek-flash` 等非 GPT 模型透传至上游，同时限制 `gpt_default_effort` 仅作用于 `gpt-*` 模型。
-
-**0.9.9**：默认关闭通过 sub2api 管理员密钥自动更新/覆写账号模型列表（`sub2api.sync_models: false`）——启动注册、健康循环与手动恢复不再调用 `sync-upstream` 或覆写 `credentials.model_mapping`（避免把 sub2api 侧手动配置好的模型列表如含 DeepSeek 的 OpenAI 账号覆盖成仅剩 GPT），自动 PAUSE/RESUME、额度备注同步、并发同步等其余功能保持不变。
-
-**0.9.8**：适配 Mirasim 按额度计费模型并彻底区分**个人额度（Personal · `/v1/limits`）**与**空间额度（Space · `/v2/machines`）**——支持纯额度响应、在概览/账号列表/sub2api 备注中分账展示具体余额与付费来源、支持一键在空间额度与个人额度间双向切换，并移除缺少旧订阅到期时间导致的误报告警；修复生产日志暴露的 30 秒死循环探测刷屏（`needsReauth` 死凭证自动停探且支持磁盘替换凭证热恢复、`429 credit_exhausted_shared` 严格遵守 `retry-after` 探测冷却）、`sub2apiRequest` 吞掉服务端错误信息（明确提示 404 不存在分组）、多账号 `ScheduleState` 调度日志缺少账号标识，以及 `sync-upstream` 在登录失效时误报拓扑错误。
-
-**0.9.7**：修复反代与 sub2api 的模型列表加载与自动同步问题——relay 后端 `GET /v1/models` 在上游 429/5xx 时自动降级 `/v1/model-roster`（不触发退避）；修复 sub2api Codex（OpenAI）账号回读校验失败、共享额度耗尽时健康循环跳过 `model_mapping` 同步，以及 `config.example.json` 残留旧 4 系列白名单的问题；修复 `backend: "space"` 的 `getCatalog()` 并发竞态/断连卡死、`probeUpstream`、面板门禁与 `[1m]` 模型启停，以及 `deploy-agent.py` 对 `space` 后端的升级就绪探测。
-
-**0.9.6**：新增 `space.session_reuse`（默认关闭）——开启后复用上一个回合的 `sessionKey`，只付一次约 19k tokens 的 agent 基线。上下文会跨请求累积，仅在单用户部署使用；`max_concurrency > 1` 时自动退回干净会话（并发共用会话会串流）。
-
-**0.9.5**：新增 `backend: "space"`——把 `/v1/messages` 变成**云空间里的 agent 回合**，费用从空间额度扣。通道是 WebSocket（`/v2/gateway/session` → `wss://…/v2/gateway/ws` → `prompt` 帧），不是 HTTP 路由。语义差别如实暴露：tools 被丢弃、不返回 tool_use、每次约 19–20k tokens 的 agent 基线。流式打开在 `streaming` 阶段而非首个 token，带 15s 心跳与 50ms 合并；客户端断开时向空间发 `stop`。见 [空间后端](SPACE-BACKEND.md)。
-
-**0.9.4**：空间额度可在网页端选择——「运行概览」新增空间额度卡片，列出每个空间/机器的余额与当前付费来源，一键把有余额的空间设为付费来源。`/v2` 请求改为只发 access token，与官方客户端的调用方式一致。见 [空间额度说明](SPACE-CREDIT.md)。
-
-**0.9.3**：新增**空间额度**接口——Mirasim 的 `/v1/limits` 只报个人额度、不认空间；真正的空间账本在 `/v2/machines/<nodeId>/credit`，桥接器现在以 `bridge_secret` 鉴权透出（`/v2/machines`、`/v2/machines/member-seats`、`/v2/machines/<nodeId>/credit`），并提供 `space-credit` 命令。见 [空间额度说明](SPACE-CREDIT.md)。
-
-**0.9.2**：新增 `local_only` 单账号自用形态（默认关闭）：把同一账号的在途请求压到 1、空闲期不再每 tick 探测上游、额度/会员后台轮询拉长。修复「登录状态」卡片报 `Unknown operation`（宿主机与容器两层操作白名单都漏了 `reauth`）；修复注册到 sub2api 的并发与本地闸门可能不一致。见 [变更记录](CHANGELOG.md) · [降低暴露面说明](LOCAL-ONLY.md)。
-
-**0.9.0 本地升级包**：控制台整体重写为设计令牌体系（对比度全部 ≥ 4.5:1、rem 字号、44px 触控、三态主题、深链路由、命令面板、无阻塞对话框），静态资源改用 ETag + 304 + gzip；协议侧放通 `/v1/chat/completions`、透传 `[1m]` 模型后缀、完整解析 roster `agents`，并新增**登录失效后可重新登录**（只替换凭证，不改账号配置，无需重启）。升级前请读 [0.9.0 说明](UPGRADE-0.9.0.md) —— 宿主机后台必须一起更新。
-
-**0.8.9**：恢复邮箱验证码入口，新增 portable/auth-device JSON 凭证导入、取消登录和导入重试保护。在“账号管理 → 新增账号”选择邮箱登录，或选择 JSON 文件后导入。导入前校验身份，仅保存必要凭证，可自动托管到当前 bridge；同名 profile 不覆盖。操作和验证范围见 [网页后台说明](PANEL.md) · [账号导入说明](ACCOUNTS.md)。
-
-**0.8.8**：修复 GPT 输出预算、上下文压缩和存储设置被删除/覆盖的问题，补全非流式推理与工具历史，移除 GPT 报错后错误注入 Claude 身份的重试。新增可调整的 GPT 默认推理档（high，仅补客户端未指定的档位，可能增加耗时与 Token）和“最近 GPT 请求”诊断卡；修复晚到的模型替换检测。已通过实际 gpt-6-astra Responses 多轮/工具测试，详见 [GPT 接入与排查](CODEX.md) · [验证记录](VERIFY.md)。
-
-**0.8.7**：新增按账号、模型和时间查看 Token 消耗、每日趋势、请求明细和 CSV 导出；支持自定义单价估算，记录保留 30 天，未知用量明确标记。网页改为局部自动刷新，新增账号筛选、提醒、批量检测控制、模型查找和匿名诊断导出。操作与费用口径见 [用量统计](USAGE.md) · [网页管理](PANEL.md)。已有网页升级服务可在“版本与升级”检查并升级，成功后刷新网页。
-
-**0.8.6**：新增每账号会员到期展示，以及可选的 5h/7d 自动窗口任务（按需发送一次 hi，默认关闭、限制次数、持久化防重、复查确认）。使用方法和计费说明见 [会员与窗口](MEMBERSHIP-WINDOWS.md)。
-
-**0.8.0**：多个 Mira 账号共用一个 bridge 地址，网页登录后自动托管并注册到 sub2；网页升级同时更新宿主机后台，不再需要进服务器终端（从 0.7.x 升级需最后一次运行安装器，见 [UPGRADE-0.8.0.md](UPGRADE-0.8.0.md)）；网页新增全部账号一览、按账号暂停/恢复调度。
-
-0.7.2 只对 Claude 模型注入 Claude Code 身份提示词（GPT/Kimi 不再自称 Claude Code），识别 relay 的模型替换，并新增 Codex 专用 openai 账号：[CODEX.md](CODEX.md) · 检测报告 [VERIFY.md](VERIFY.md)。流式排障见 [STREAM-TROUBLESHOOTING.md](STREAM-TROUBLESHOOTING.md)。这不是 OpenAI Chat Completions 转换功能；客户端协议仍需正确配置。
+**最近变更**见 [CHANGELOG.md](CHANGELOG.md)。从 0.8.x 升到 0.9.x 前请读 [0.9.0 升级说明](UPGRADE-0.9.0.md)——宿主机后台必须一起更新。GPT 接入见 [CODEX.md](CODEX.md)，流式排障见 [STREAM-TROUBLESHOOTING.md](STREAM-TROUBLESHOOTING.md)，用量统计见 [USAGE.md](USAGE.md)，会员与窗口见 [MEMBERSHIP-WINDOWS.md](MEMBERSHIP-WINDOWS.md)，空间额度/后端见 [SPACE-CREDIT.md](SPACE-CREDIT.md) · [SPACE-BACKEND.md](SPACE-BACKEND.md)。已不适用当前版本的旧设计与旧升级说明归档在 [docs/archive/](docs/archive/)。
 
 **无需 SSH，在对话或 GitHub 里触发升级：**见 [REMOTE-CONTROL.md](REMOTE-CONTROL.md)。服务器主动读取升级指令，无需公网管理端口。已安装的旧版部署工具需要通过云厂商网页终端/服务器面板更新一次；这里不能凭空接入一个没有远程控制通道的服务器。
 
@@ -50,7 +10,7 @@
 
 **以后不想手动上传 ZIP：**见 [NETWORK-DEPLOY.md](NETWORK-DEPLOY.md)。一次性安装宿主机部署工具后，可用带独立密钥的 HTTP 接口拉取固定发布源并更新镜像，失败尝试回退。源码与发布入口：[GitHub](https://github.com/sun20101227/mirasim-bridge) · [最新版本](https://github.com/sun20101227/mirasim-bridge/releases/latest)。服务器仍需按说明接入一次。
 
-**已部署 0.7.x 的用户请按 [UPGRADE-0.8.0.md](UPGRADE-0.8.0.md) 升级**（更早版本先看 [UPGRADE-0.5.0.md](UPGRADE-0.5.0.md)）。新增账号操作见 [ACCOUNTS.md](ACCOUNTS.md)。
+**已部署 0.7.x 的用户请按 [UPGRADE-0.8.0.md](docs/archive/UPGRADE-0.8.0.md) 升级**（更早版本先看 [UPGRADE-0.5.0.md](UPGRADE-0.5.0.md)）。新增账号操作见 [ACCOUNTS.md](ACCOUNTS.md)。
 
 本版参考 [KIDA-MNESIA/cpa-plugin-mirasim](https://github.com/KIDA-MNESIA/cpa-plugin-mirasim) 移植了设备签名、加密元数据、票据缓存、token 刷新、GPT Responses/compact 和额度查询，见 [RELAY.md](RELAY.md) 与 [许可说明](THIRD-PARTY-NOTICES.md)。
 
@@ -133,6 +93,7 @@ node mirasim-bridge.js serve
 | `sub2api.concurrency` / `forward.max_concurrency` | 均默认 2。注册到 sub2api 时用两者与 `local_only` 闸门的**较小值**（`upstreamConcurrency()`），所以调高其中一个不会让 sub2api 发出超过本地上限的请求；后台保存并发后也会把该值同步回 sub2api 账号 |
 | `forward.kimi_max_concurrency` | 默认 1，每个 worker 的 Kimi 并发上限 |
 | `constraints.disabled_models` | 默认空数组。可列出要禁用的模型 |
+| `constraints.translation_fallbacks` | 默认 `["adaptive-thinking", "max-tokens-8192", "remove-reasoning"]`。OpenAI→Messages 转译遇上游 `404 model_unavailable` 时依次尝试的降级步骤；`max-tokens-8192` 会截断长输出、`remove-reasoning` 会关掉推理，命中的步骤写进 `X-Mirasim-Bridge-Fallback` 响应头。`[]` 关闭降级，404 原样返回 |
 | `constraints.kimi_default_effort` | 默认 low；保留调用方显式推理配置，空字符串关闭默认注入 |
 | `quota.enabled` / `quota.sync_notes` / `quota.interval_sec` | 默认开启查询和备注同步，每 300 秒一次 |
 | `diagnostics.timeout_sec` / `diagnostics.max_tokens` | bridge 检测默认 30 秒、128 token，不改变 sub2 内置测试超时 |

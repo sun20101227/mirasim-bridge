@@ -16,11 +16,11 @@
 
 将 ZIP 解压到新的目录，在 `mirasim-bridge` 目录运行 `sha256sum -c SHA256SUMS` 校验文件。保留原配置、凭证、Compose 项目名和数据卷；不需要重新初始化账号。
 
-已有配置如果明确设置 `forward.replay_buffer_mb`，升级会保留该值，包括旧的 `8`。未配置时直接采用新默认值 `64`。完成程序升级后，在后台选择报错的账号，将“请求体上限（MB）”改为 `64` 并保存；如果是多个托管账号，请分别设置。已有配置也可按 [DOCKER.md](DOCKER.md) 的“修改配置”步骤编辑该字段并重启。
+已有配置如果明确设置 `forward.replay_buffer_mb`，升级会保留该值，包括旧的 `8`。未配置时直接采用新默认值 `64`。完成程序升级后，在后台选择报错的账号，将“请求体上限（MB）”改为 `64` 并保存；如果是多个托管账号，请分别设置。已有配置也可按 [DOCKER.md](../../DOCKER.md) 的“修改配置”步骤编辑该字段并重启。
 
 ## 使用源码 Compose 的部署
 
-按 [DOCKER.md](DOCKER.md) 的“凭证、升级和停止”操作，将原 `.env` 复制到新源码目录，确认 Compose 项目名、数据卷和网络与原部署一致后执行：
+按 [DOCKER.md](../../DOCKER.md) 的“凭证、升级和停止”操作，将原 `.env` 复制到新源码目录，确认 Compose 项目名、数据卷和网络与原部署一致后执行：
 
 ```bash
 docker compose stop bridge
@@ -45,7 +45,7 @@ sudo python3 scripts/install-panel.py
 
 ## systemd 部署
 
-从新源码目录按 [DEPLOY.md](DEPLOY.md) 运行现有安装器，再启动服务：
+从新源码目录按 [DEPLOY.md](../../DEPLOY.md) 运行现有安装器，再启动服务：
 
 ```bash
 sudo systemctl stop mirasim-bridge

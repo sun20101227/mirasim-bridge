@@ -1,5 +1,15 @@
 # 变更记录
 
+## 未发布
+
+- **修复账号被反复 PAUSE、客户端报 `No available accounts`**：推理请求遇到上游 `403` 时，旧版不看内容就当成凭证失效，清掉设备票据并冷却 30 秒。这 30 秒里该账号的所有请求和健康探测都报 `Mirasim device ticket cooling down`，于是被 PAUSE；sub2api 在多个账号间换号重试同一条请求，几个账号会同时被锁。现在 403 会先读响应体：只有内容指向票据、token、签名或登录时才作废票据，否则保留票据并返回带上游原因的 503（仍不透传 403）。`401` 和控制路由（`/v1/models` 等）的 403 行为不变。
+- 上游 401/403 告警现在附带路径、模型、请求结构摘要、`x-mirasim-error` 和上游错误内容；转发前就失败的请求（例如票据冷却）也会记一行日志。实测上游对「claude agent 但不像 Claude Code 的请求」会回 `403 permission_denied: this client is not supported`，这正是线上 403 的来源。
+- **DeepSeek 带 tools 的请求**：2026-11-29 实测（直连 relay，以及官方客户端 0.0.850 自己的 dsh 会话）上游对任何带非空 `tools` 的 deepseek 请求回 `404 model_unavailable`，与 `max_tokens`、推理参数、`client_version`、User-Agent、agent 都无关；不带工具的请求 200，所以 sub2api 账号测试能通而 dsh 不行。桥接器不再对这类 404 做降级重试（三步降级从不碰 tools，只会每个账号多打 3 次上游），而是一次返回，错误信息说明原因，并带 `x-mirasim-bridge-hint: deepseek-tools-unavailable` 响应头。上游恢复后无需改配置。
+- 新增 `probe-shape` 诊断命令：用指定账号经运行中的桥接器逐个发 `hi` 变体（加 system / tools / max_tokens / 推理参数 / chat 转译），找出是哪个字段让上游拒绝。不经过 sub2api，不会触发暂停。
+- 新增 `constraints.translation_fallbacks`：可逐项开关 0.9.14 引入的转译 404 降级步骤（`adaptive-thinking` / `max-tokens-8192` / `remove-reasoning`）。默认保持全部开启，行为不变；设为 `[]` 时上游 404 原样返回。降级全部失败时，告警日志会列出已尝试的步骤。
+- 重构：`handleProxy` 从约 640 行的单函数拆成按阶段命名的步骤函数（路由、请求体清洗、头部、采样重试、转译降级、各类响应），流式错误收尾合并为一处，去掉重复的 credit balance 处理。代理行为不变，全部回归测试通过。
+- 文档：README 不再重复版本说明，统一见本文件；已不适用的 `DESIGN.v3.md`、`UPGRADE-0.4.3.md`、`UPGRADE-0.8.0.md`、`UPGRADE-0.8.10.md` 移到 `docs/archive/`。
+
 ## 0.9.15 — 2026-11-29
 
 - DeepSeek 转译遇到上游 `404 model_unavailable` 时，优先尝试保留推理配置并降低输出预算。成功响应通过 `X-Mirasim-Bridge-Fallback` 标明应用的步骤。

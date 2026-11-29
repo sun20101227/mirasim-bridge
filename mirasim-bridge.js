@@ -171,6 +171,10 @@ const DEFAULT_CONFIG = {
     adaptive_effort: false,
     // 合成 thinking.type=adaptive 时使用的档位；空 = 不合成（不猜上游接受的档位）。
     adaptive_default_effort: '',
+    // OpenAI→Messages 转译请求遇到上游 404 model_unavailable 时依次尝试的降级步骤（0.9.14）。
+    // 每一步都会改变请求语义：max-tokens-8192 会截断长输出，remove-reasoning 会关掉推理。
+    // 命中的步骤写进响应头 x-mirasim-bridge-fallback。设为 [] 关闭降级，404 原样返回给客户端。
+    translation_fallbacks: ['adaptive-thinking', 'max-tokens-8192', 'remove-reasoning'],
   },
   keepalive: {
     enabled: true,
@@ -368,6 +372,9 @@ function validateConfig(cfg) {
   if (!Array.isArray(cfg.constraints.disabled_models) || cfg.constraints.disabled_models.some((s) => typeof s !== 'string' || !s.trim())) throw new Error('disabled_models 必须是模型 ID 数组');
   if (!['', 'low', 'high', 'max'].includes(cfg.constraints.kimi_default_effort)) throw new Error('kimi_default_effort 必须为空/low/high/max');
   if (!['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(cfg.constraints.gpt_default_effort)) throw new Error('gpt_default_effort 必须为空/low/medium/high/xhigh/max/ultra');
+  if (!Array.isArray(cfg.constraints.translation_fallbacks) || cfg.constraints.translation_fallbacks.some((x) => !TRANSLATION_FALLBACK_STEPS.includes(x))) {
+    throw new Error(`constraints.translation_fallbacks 只能包含 ${TRANSLATION_FALLBACK_STEPS.join(' / ')}`);
+  }
   if (typeof cfg.constraints.adaptive_effort !== 'boolean') throw new Error('constraints.adaptive_effort 必须是布尔值');
   if (!['', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(cfg.constraints.adaptive_default_effort)) throw new Error('adaptive_default_effort 必须为空/low/medium/high/xhigh/max/ultra');
   if (typeof cfg.quota.enabled !== 'boolean' || typeof cfg.quota.sync_notes !== 'boolean' || !Number.isInteger(cfg.quota.interval_sec) || cfg.quota.interval_sec < 60) throw new Error('quota 需要布尔开关和至少 60 秒的同步间隔');
@@ -2938,176 +2945,264 @@ function failRequest(res, error, status) {
   res.end(body);
 }
 
-async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
-  const controller = new AbortController();
-  let kimiSlot = false;
-  const abort = () => controller.abort();
-  res.once('close', abort);
-  const startedAt = Date.now();
-  let ttfbMs = null, outcome = null, cleanBody = null;
-  let usage = null, attempts = 0;
-  let gptEffortSource = null, reportedEffort = null;
-  const observeUsage = (event, type) => {
-    usage?.accept(event, type);
-    const effort = event?.response?.reasoning?.effort;
-    if (typeof effort === 'string' && effort.length <= 32) reportedEffort = effort;
+// --- handleProxy：一次代理请求的编排。每一步是下面的一个具名函数，共享一个请求状态 st。---
+// 约定：返回 true 的步骤已经写完响应，编排器直接结束。
+
+/** Translated 404 model_unavailable 的自动降级步骤，按顺序尝试。见 constraints.translation_fallbacks。 */
+const TRANSLATION_FALLBACK_STEPS = ['adaptive-thinking', 'max-tokens-8192', 'remove-reasoning'];
+
+function newProxyState(req, res, cfg, ctx, agent) {
+  const st = {
+    req, res, cfg, ctx, agent,
+    controller: new AbortController(),
+    startedAt: Date.now(),
+    acctTag: `[${ctx.key || 'main'}]`,
+    target: null, headers: null, upRes: null,
+    // route
+    pathname: '/', upstreamPath: req.url, wirePath: '', isResponses: false, isChatCompletions: false, spaceRoute: null,
+    // body
+    outBody: null, cleanBody: null, hadSampling: false, responsesStream: true,
+    translatedFrom: null, translatedStream: false, translatedIncludeUsage: true,
+    translationFallbacks: [], prefetchedErrorText: null,
+    // accounting
+    kimiSlot: false, ttfbMs: null, outcome: null, usage: null, attempts: 0,
+    gptEffortSource: null, reportedEffort: null,
   };
-  const countOk = () => { ctx.counters.ok++; outcome = 'ok'; };
-  const countErr = () => { ctx.counters.err++; outcome = 'err'; };
+  st.abort = () => st.controller.abort();
+  st.countOk = () => { ctx.counters.ok++; st.outcome = 'ok'; };
+  st.countErr = () => { ctx.counters.err++; st.outcome = 'err'; };
+  st.observeUsage = (event, type) => {
+    st.usage?.accept(event, type);
+    const effort = event?.response?.reasoning?.effort;
+    if (typeof effort === 'string' && effort.length <= 32) st.reportedEffort = effort;
+  };
+  return st;
+}
+
+async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
+  const st = newProxyState(req, res, cfg, ctx, agent);
+  res.once('close', st.abort);
   try {
-  const target = resolveTarget(cfg, {
-    preferPid: ctx.keepalive ? ctx.keepalive.pid : null,
-    strict: Boolean(ctx.keepalive),
-  });
-  if (!target) {
-    countErr();
-    return fail503(res, 'no live agent session (keepalive down?)');
-  }
+    const target = resolveTarget(cfg, {
+      preferPid: ctx.keepalive ? ctx.keepalive.pid : null,
+      strict: Boolean(ctx.keepalive),
+    });
+    if (!target) {
+      st.countErr();
+      return fail503(res, 'no live agent session (keepalive down?)');
+    }
+    // --- backend: space —— 走云空间 agent 回合，费用从空间额度扣 ---
+    // 必须在 readBody 之前：handleSpaceProxy 自己按需读 body（GET /v1/models、
+    // /v1/limits 根本没有 body，先读会永远等不到数据）。
+    if (target.space) return handleSpaceProxy(req, res, cfg, ctx, target.space);
+    st.target = target;
 
-  // --- backend: space —— 走云空间 agent 回合，费用从空间额度扣 ---
-  // 必须在 readBody 之前：handleSpaceProxy 自己按需读 body（GET /v1/models、
-  // /v1/limits 根本没有 body，先读会永远等不到数据）。
-  if (target.space) {
-    return handleSpaceProxy(req, res, cfg, ctx, target.space);
-  }
+    const { body, overflow } = await readBody(req, replayLimit);
+    if (overflow) {
+      st.countErr();
+      return failRequest(res, {
+        code: 'request_too_large',
+        message: `request body exceeds forward.replay_buffer_mb (${replayLimit / 1024 / 1024}MB); increase the request body limit in account settings or reduce the request size`,
+      }, 413);
+    }
+    if (resolveProxyRoute(st)) return;
+    if (prepareProxyBody(st, body)) return;
+    if (acquireKimiSlot(st)) return;
+    st.headers = buildUpstreamHeaders(st);
 
-  const { body, overflow } = await readBody(req, replayLimit);
-  if (overflow) {
-    countErr();
-    return failRequest(res, {
-      code: 'request_too_large',
-      message: `request body exceeds forward.replay_buffer_mb (${replayLimit / 1024 / 1024}MB); increase the request body limit in account settings or reduce the request size`,
-    }, 413);
-  }
+    try {
+      st.upRes = await sendUpstream(st, st.outBody);
+      st.ttfbMs = Date.now() - st.startedAt;
+    } catch (err) {
+      invalidateTarget();
+      st.countErr();
+      if (!res.destroyed) warn(`${st.acctTag} 转发失败 ${st.pathname} model=${st.cleanBody?.model || '-'}：${err.code || err.message}`);
+      return fail503(res, `upstream error: ${err.code || err.message}`);
+    }
+    if (await retrySamplingOn400(st)) return;
+    if (await applyTranslationFallbacks(st)) return;
 
+    const status = st.upRes.statusCode;
+    ctx.lastUpstreamAt = Date.now();   // 任何上游交互都算活动：local_only 静默期由此重新计时
+    if (status >= 200 && status < 300) {
+      ctx.lastUpstreamOkAt = Date.now();   // 健康循环据此省掉紧随其后的合成探测
+      if (ctx.keepalive && target.is_keepalive) ctx.keepalive.authFails = 0;
+    }
+    if (await rejectUpstreamAuth(st)) return;
+    if (await respondModelsRosterFallback(st)) return;
+    if (status === 429 || status === 529) applyRateBackoff(st, status, st.upRes.headers);
+    if (await respondUpstreamClientError(st)) return;
+    if (await respondModelCatalog(st)) return;
+    if (await respondSpaceCredit(st)) return;
+    if (await respondTranslated(st)) return;
+    if (await respondAggregatedResponses(st)) return;
+    if (await respondNativeStream(st)) return;
+    await pipePassthrough(st);
+  } finally {
+    await finishProxyRequest(st);
+  }
+}
+
+/** 规范化入站路径，并按后端拒绝不支持的方法/路径。 */
+function resolveProxyRoute(st) {
+  const { req, res, target } = st;
   const pathname = String(req.url || '').split('?')[0].replace(/\/+$/, '') || '/';
-  const acctTag = `[${ctx.key || 'main'}]`;
   let upstreamPath = req.url;
   if (pathname === '/backend-api/codex/responses' || pathname === '/backend-api/codex/responses/compact') {
     upstreamPath = req.url.replace('/backend-api/codex/', '/v1/');
   } else if (['/responses', '/responses/compact', '/chat/completions', '/messages', '/messages/count_tokens', '/models'].includes(pathname)) {
     upstreamPath = '/v1' + req.url;
   }
-  let wirePath = upstreamPath.split('?')[0].replace(/\/+$/, '');
+  const wirePath = upstreamPath.split('?')[0].replace(/\/+$/, '');
   const isResponses = wirePath === '/v1/responses' || wirePath === '/v1/responses/compact';
   // OpenAI-schema route. For GPT models the relay serves /v1/chat/completions natively;
   // for Messages-only families (claude-*, deepseek-*, glm-*, kimi-*), we translate to
   // Mirasim's native /v1/messages wire and translate the response back.
   const isChatCompletions = wirePath === '/v1/chat/completions';
-  let spaceRoute = null;   // set below when this is a /v2 space-credit read
+  Object.assign(st, { pathname, upstreamPath, wirePath, isResponses, isChatCompletions });
   if (target.relay) {
     const control = ['/v1/models', '/v1/limits', '/v1/model-roster'].includes(wirePath);
     // Space credit lives outside /v1: /v2/machines[/<node>][/credit] and /v2/machines/member-seats.
     // Read-only, access-token authenticated, never signed or sealed.
-    const isSpaceCredit = spaceCreditPath(wirePath) !== null;
-    spaceRoute = spaceCreditPath(wirePath);
-    if (!(control || isSpaceCredit ? req.method === 'GET'
+    st.spaceRoute = spaceCreditPath(wirePath);
+    if (!(control || st.spaceRoute !== null ? req.method === 'GET'
         : req.method === 'POST' && (isResponses || isChatCompletions || ['/v1/messages', '/v1/messages/count_tokens'].includes(wirePath)))) {
-      warn(`${acctTag} 本地拒绝 400 ${req.method} ${pathname}（不支持的路径）`);
-      return fail400(res, { message: '直连模式支持 Messages、GPT Responses/compact、Chat Completions（透传），以及 models/limits/model-roster/space-credit' });
+      warn(`${st.acctTag} 本地拒绝 400 ${req.method} ${pathname}（不支持的路径）`);
+      fail400(res, { message: '直连模式支持 Messages、GPT Responses/compact、Chat Completions（透传），以及 models/limits/model-roster/space-credit' });
+      return true;
     }
     // Match the signed path exactly, including requests ending with a slash.
-    upstreamPath = wirePath + (req.url.includes('?') ? '?' + req.url.split('?').slice(1).join('?') : '');
+    st.upstreamPath = wirePath + (req.url.includes('?') ? '?' + req.url.split('?').slice(1).join('?') : '');
+    return false;
   }
-  if (isResponses && !target.relay) return fail400(res, { message: 'Responses 需要 backend=relay；session 后端仅支持 Messages' });
-  if (isChatCompletions && !target.relay) return fail400(res, { message: 'Chat Completions 需要 backend=relay；session 后端（本地 Mirasim 进程）仅暴露 Messages' });
-  if (!target.relay && !(req.method === 'GET' && wirePath === '/v1/models')
+  let reject = null;
+  if (isResponses) reject = 'Responses 需要 backend=relay；session 后端仅支持 Messages';
+  else if (isChatCompletions) reject = 'Chat Completions 需要 backend=relay；session 后端（本地 Mirasim 进程）仅暴露 Messages';
+  else if (!(req.method === 'GET' && wirePath === '/v1/models')
       && !(req.method === 'POST' && ['/v1/messages', '/v1/messages/count_tokens'].includes(wirePath))) {
-    return fail400(res, { message: 'session 后端仅支持 POST /v1/messages、/v1/messages/count_tokens 与 GET /v1/models' });
+    reject = 'session 后端仅支持 POST /v1/messages、/v1/messages/count_tokens 与 GET /v1/models';
   }
+  if (reject) { fail400(res, { message: reject }); return true; }
+  return false;
+}
+
+/** 解析并清洗请求体：OpenAI→Messages 转译、Responses 规范化、/v1/messages 约束清洗（§1.2）+ CC 注入（§1.1）。 */
+function prepareProxyBody(st, body) {
+  const { req, res, cfg, ctx, target, acctTag, pathname } = st;
   if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') {
-    return fail400(res, { message: '不支持压缩请求体，请发送未压缩 JSON' });
+    fail400(res, { message: '不支持压缩请求体，请发送未压缩 JSON' });
+    return true;
   }
+  st.outBody = body;
+  const parse = () => { try { return JSON.parse(body.toString('utf8')); } catch { return null; } };
+  const applyClean = (cleaned, notes) => {
+    for (const n of notes) ctx.counters.sanitized[n] = (ctx.counters.sanitized[n] || 0) + 1;
+    st.cleanBody = cleaned;
+    st.hadSampling = hasSampling(cleaned);
+    st.outBody = Buffer.from(JSON.stringify(cleaned));
+  };
+  if (req.method !== 'POST') return false;
 
-  // --- /v1/messages：约束清洗（§1.2）+ CC 注入（§1.1），幂等 ---
-  let outBody = body;
-  cleanBody = null;          // 清洗后的请求对象；自愈重试时还要再改
-  let hadSampling = false;
-  let responsesStream = true;
-  let translatedFrom = null;
-  let translatedStream = false;
-  let translatedIncludeUsage = true;
-
-  if (req.method === 'POST' && target.relay && (isChatCompletions || (isResponses && !wirePath.endsWith('/compact')))) {
-    let original = null;
-    try { original = JSON.parse(body.toString('utf8')); } catch { /* handled below */ }
+  if (target.relay && (st.isChatCompletions || (st.isResponses && !st.wirePath.endsWith('/compact')))) {
+    const original = parse();
     if (isPlainObject(original) && needsMessagesWire(original.model)) {
       try {
-        const translated = isChatCompletions ? chatCompletionsToMessages(original) : responsesToMessages(original);
+        const translated = st.isChatCompletions ? chatCompletionsToMessages(original) : responsesToMessages(original);
         if (!hasCC(translated.body.system) && needsCCIdentity(translated.body.model, cfg)) ctx.counters.injected++;
         const { body: cleaned, notes, error } = sanitizeMessagesRequest(translated.body, cfg, { roster: ctx.roster || null });
         if (error) {
-          countErr();
+          st.countErr();
           warn(`${acctTag} 本地拒绝 400 ${pathname} model=${original.model}：${error.message || error.code || 'invalid'}`);
-          return fail400(res, error);
+          fail400(res, error);
+          return true;
         }
-        for (const n of notes) ctx.counters.sanitized[n] = (ctx.counters.sanitized[n] || 0) + 1;
-        translatedFrom = isChatCompletions ? 'chat_completions' : 'responses';
-        translatedStream = translated.downstreamStream;
-        translatedIncludeUsage = translated.includeUsage !== false;
-        wirePath = '/v1/messages';
-        upstreamPath = '/v1/messages';
-        cleanBody = cleaned;
-        hadSampling = hasSampling(cleaned);
-        outBody = Buffer.from(JSON.stringify(cleaned));
+        st.translatedFrom = st.isChatCompletions ? 'chat_completions' : 'responses';
+        st.translatedStream = translated.downstreamStream;
+        st.translatedIncludeUsage = translated.includeUsage !== false;
+        st.wirePath = '/v1/messages';
+        st.upstreamPath = '/v1/messages';
+        applyClean(cleaned, notes);
       } catch (err) {
-        countErr();
+        st.countErr();
         warn(`${acctTag} 协议转换拒绝 400 ${pathname} model=${original.model}：${err.message}`);
-        return fail400(res, { message: err.message, code: err.code, param: err.param });
+        fail400(res, { message: err.message, code: err.code, param: err.param });
+        return true;
       }
+      return false;
     }
   }
 
-  if (req.method === 'POST' && !translatedFrom && isResponses) {
+  if (st.isResponses) {
     try {
       const original = JSON.parse(body.toString('utf8'));
       const isGptModel = typeof original?.model === 'string' && original.model.startsWith('gpt-');
-      gptEffortSource = original?.reasoning?.effort != null ? 'client' : Array.isArray(original?.input) && original.input.some(i => i?.type === 'configuration_update' && i.reasoning?.effort != null) ? 'history' : (isGptModel && cfg.constraints.gpt_default_effort) ? 'account_default' : 'upstream_default';
+      st.gptEffortSource = original?.reasoning?.effort != null ? 'client'
+        : Array.isArray(original?.input) && original.input.some(i => i?.type === 'configuration_update' && i.reasoning?.effort != null) ? 'history'
+          : (isGptModel && cfg.constraints.gpt_default_effort) ? 'account_default' : 'upstream_default';
       const normalized = normalizeResponses(original, {
-        compact: wirePath.endsWith('/compact'), allowed: (id) => isModelAllowed(id, cfg),
+        compact: st.wirePath.endsWith('/compact'), allowed: (id) => isModelAllowed(id, cfg),
         defaultEffort: cfg.constraints.gpt_default_effort,
       });
-      responsesStream = normalized.downstreamStream;
-      cleanBody = normalized.body;
-      outBody = Buffer.from(JSON.stringify(cleanBody));
+      st.responsesStream = normalized.downstreamStream;
+      st.cleanBody = normalized.body;
+      st.outBody = Buffer.from(JSON.stringify(st.cleanBody));
     } catch (err) {
       warn(`${acctTag} 本地拒绝 400 ${pathname}：${err.message}`);
-      return fail400(res, { message: err.message });
+      fail400(res, { message: err.message });
+      return true;
     }
+    return false;
   }
-  if (req.method === 'POST' && wirePath === '/v1/messages/count_tokens') {
-    let parsed;
-    try { parsed = JSON.parse(body.toString('utf8')); } catch { /* handled below */ }
-    if (!isPlainObject(parsed) || !isModelAllowed(parsed.model, cfg)) return fail400(res, { message: 'count_tokens 需要允许的 model 和 JSON 对象' });
-  }
-  if (req.method === 'POST' && !translatedFrom && wirePath === '/v1/messages') {
-    let parsed = null;
-    try { parsed = JSON.parse(body.toString('utf8')); } catch { /* 下面统一返回本地 400 */ }
-    if (!isPlainObject(parsed)) return fail400(res, { message: '请求体必须是 JSON 对象' });
-    if (parsed) {
-      if (!hasCC(parsed.system) && needsCCIdentity(parsed.model, cfg)) ctx.counters.injected++;
-      // Synthetic adaptive thinking is opt-in and needs the cached roster (the one
-      // source that marks a model adaptive); no extra network call on the hot path.
-      const { body: cleaned, notes, error } = sanitizeMessagesRequest(parsed, cfg, { roster: ctx.roster || null });
-      if (error) {
-        countErr();
-        return fail400(res, error);
-      }
-      for (const n of notes) ctx.counters.sanitized[n] = (ctx.counters.sanitized[n] || 0) + 1;
-      cleanBody = cleaned;
-      hadSampling = hasSampling(cleaned);
-      outBody = Buffer.from(JSON.stringify(cleaned));
+  if (st.wirePath === '/v1/messages/count_tokens') {
+    const parsed = parse();
+    if (!isPlainObject(parsed) || !isModelAllowed(parsed.model, cfg)) {
+      fail400(res, { message: 'count_tokens 需要允许的 model 和 JSON 对象' });
+      return true;
     }
+    return false;
   }
+  if (st.wirePath === '/v1/messages') {
+    const parsed = parse();
+    if (!isPlainObject(parsed)) { fail400(res, { message: '请求体必须是 JSON 对象' }); return true; }
+    if (!hasCC(parsed.system) && needsCCIdentity(parsed.model, cfg)) ctx.counters.injected++;
+    // Synthetic adaptive thinking is opt-in and needs the cached roster (the one
+    // source that marks a model adaptive); no extra network call on the hot path.
+    const { body: cleaned, notes, error } = sanitizeMessagesRequest(parsed, cfg, { roster: ctx.roster || null });
+    if (error) {
+      st.countErr();
+      fail400(res, error);
+      return true;
+    }
+    applyClean(cleaned, notes);
+  }
+  return false;
+}
 
-  // --- 头部卫生（§7-4）---
-  if (cleanBody && modelFamily(cleanBody.model) === 'kimi') {
-    if ((ctx.kimiInflight || 0) >= effectiveConcurrency(cfg, 'kimi')) {
-      ctx.counters.rejected++;
-      return fail503(res, 'Kimi concurrency limit reached; other models remain available');
-    }
-    ctx.kimiInflight = (ctx.kimiInflight || 0) + 1;
-    kimiSlot = true;
+function acquireKimiSlot(st) {
+  const { cfg, ctx, cleanBody } = st;
+  if (!cleanBody || modelFamily(cleanBody.model) !== 'kimi') return false;
+  if ((ctx.kimiInflight || 0) >= effectiveConcurrency(cfg, 'kimi')) {
+    ctx.counters.rejected++;
+    fail503(st.res, 'Kimi concurrency limit reached; other models remain available');
+    return true;
+  }
+  ctx.kimiInflight = (ctx.kimiInflight || 0) + 1;
+  st.kimiSlot = true;
+  return false;
+}
+
+/** 头部卫生（§7-4）：剥离逐跳头和凭据；转译请求只发干净的 Messages 标准头。 */
+function buildUpstreamHeaders(st) {
+  const { req, target } = st;
+  if (st.translatedFrom) {
+    // Translated OpenAI -> Mirasim /v1/messages requests must not leak OpenAI/dsh client headers
+    // (such as user-agent, openai-*, anthropic-beta, x-stainless-*) onto the Messages relay.
+    return {
+      'content-type': 'application/json',
+      'anthropic-version': '2023-06-01',
+      accept: st.translatedStream ? 'text/event-stream' : 'application/json',
+      'accept-encoding': 'identity',
+    };
   }
   const headers = {};
   for (const [k, v] of Object.entries(mergedHeaders(req.headers))) {
@@ -3121,416 +3216,495 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     headers.host = `127.0.0.1:${target.port}`;
     headers.authorization = 'Bearer ' + target.token;
   }
-  if (translatedFrom) {
-    // Translated OpenAI -> Mirasim /v1/messages requests must not leak OpenAI/dsh client headers
-    // (such as user-agent, openai-*, anthropic-beta, x-stainless-*) onto the Messages relay.
-    for (const k of Object.keys(headers)) delete headers[k];
-    headers['content-type'] = 'application/json';
-    headers['anthropic-version'] = '2023-06-01';
-    headers.accept = translatedStream ? 'text/event-stream' : 'application/json';
-  } else if (isResponses) {
-    headers.accept = wirePath.endsWith('/compact') ? 'application/json' : 'text/event-stream';
-  }
+  if (st.isResponses) headers.accept = st.wirePath.endsWith('/compact') ? 'application/json' : 'text/event-stream';
   headers['accept-encoding'] = 'identity';
+  return headers;
+}
 
-  const sendOnce = (bodyBuf) => {
-    if (cleanBody && (wirePath === '/v1/messages' || isResponses)) {
-      usage ||= new UsageObservation(wirePath === '/v1/messages' ? 'messages' : wirePath.endsWith('/compact') ? 'compact' : 'responses');
-      attempts++;
-    }
-    const h = { ...headers };
-    if (bodyBuf) h['content-length'] = bodyBuf.length;
-    return requestUpstream(target, agent, {
-      method: req.method, path: upstreamPath, headers: h, body: bodyBuf,
-      signal: controller.signal,
-      headersTimeout: cfg.forward.upstream_headers_timeout_ms,
-      idleTimeout: cfg.forward.upstream_idle_timeout_ms,
-    });
+function sendUpstream(st, bodyBuf) {
+  const { cfg, wirePath } = st;
+  if (st.cleanBody && (wirePath === '/v1/messages' || st.isResponses)) {
+    st.usage ||= new UsageObservation(wirePath === '/v1/messages' ? 'messages' : wirePath.endsWith('/compact') ? 'compact' : 'responses');
+    st.attempts++;
+  }
+  const h = { ...st.headers };
+  if (bodyBuf) h['content-length'] = bodyBuf.length;
+  return requestUpstream(st.target, st.agent, {
+    method: st.req.method, path: st.upstreamPath, headers: h, body: bodyBuf,
+    signal: st.controller.signal,
+    headersTimeout: cfg.forward.upstream_headers_timeout_ms,
+    idleTimeout: cfg.forward.upstream_idle_timeout_ms,
+  });
+}
+
+/** 上游 400 credit balance 不透传：转成 503 让 sub2api 换号。 */
+function failCreditBalance(st) {
+  const { cfg, ctx } = st;
+  if (cfg.backoff?.enabled) ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
+  st.countErr();
+  warn(`${st.acctTag} 上游 400 credit balance —— 转为 503`);
+  fail503(st.res, 'upstream credit unavailable');
+  return true;
+}
+
+/** 400 且明确指出采样参数时剥掉采样参数重试一次；含混 400 不自动重放。 */
+async function retrySamplingOn400(st) {
+  if (!(st.upRes.statusCode === 400 && st.cleanBody && st.hadSampling)) return false;
+  const firstError = await readStreamText(st.upRes);
+  if (/credit balance/i.test(firstError)) return failCreditBalance(st);
+  if (!/temperature|top_p|top_k/i.test(firstError)) {
+    st.countErr();
+    const buf = Buffer.from(firstError);
+    st.res.writeHead(400, mergedHeaders(st.upRes.headers, { 'content-length': buf.length }));
+    st.res.end(buf);
+    return true;
+  }
+  delete st.cleanBody.temperature; delete st.cleanBody.top_p; delete st.cleanBody.top_k;
+  st.upRes = await sendUpstream(st, Buffer.from(JSON.stringify(st.cleanBody)));
+  st.ctx.counters.sampling_retried++;
+  return false;
+}
+
+/**
+ * 转译请求遇到 404 model_unavailable 时按 constraints.translation_fallbacks 逐步降级重试。
+ * 每一步都会改变请求语义（例如把 max_tokens 压到 8192 会截断长输出），所以命中的步骤
+ * 一律写进 x-mirasim-bridge-fallback 响应头并记日志；配置为 [] 即关闭，404 原样返回。
+ */
+/**
+ * 2026-11-29 实测（直连 relay，官方客户端 0.0.850 的 dsh 会话同样如此）：deepseek-* 只要
+ * 请求里带非空 tools 就回 404 model_unavailable，与 max_tokens、推理参数、client_version、
+ * User-Agent、agent 都无关；不带 tools（或 tools: []）则 200。sub2api 的账号测试不带工具，
+ * 所以测试能通而 dsh 这类编程客户端不行。这是上游路由行为，桥接器无法补齐。
+ */
+function isDeepseekToolRequest(body) {
+  return Boolean(body) && modelFamily(body.model) === 'deepseek' && Array.isArray(body.tools) && body.tools.length > 0;
+}
+const DEEPSEEK_TOOLS_HINT = 'Mirasim 当前不为带 tools 的 deepseek 请求分配上游（不带工具的请求可用；官方客户端同样 404），这不是桥接器或账号故障。'
+  + ' Mirasim currently refuses DeepSeek requests that carry tools; requests without tools work.';
+
+async function applyTranslationFallbacks(st) {
+  const enabled = st.cfg.constraints.translation_fallbacks;
+  if (!(st.upRes.statusCode === 404 && st.translatedFrom && st.cleanBody && enabled.length)) return false;
+  // 降级只改 max_tokens/推理参数，对「带工具」无效，只会每个账号多打 3 次上游。
+  if (isDeepseekToolRequest(st.cleanBody)) return false;
+  const body = st.cleanBody;
+  let errText = await readStreamText(st.upRes);
+  const mutations = {
+    'adaptive-thinking': ['补齐 thinking.type=adaptive', () => {
+      if (!body.output_config || body.thinking || body.output_config.effort === 'off') return false;
+      body.thinking = { type: 'adaptive' };
+      return true;
+    }],
+    // Try the smaller budget while reasoning is still present. Removing it
+    // first skips requests that require both adaptive thinking and the cap.
+    'max-tokens-8192': ['降级 max_tokens=8192', () => {
+      if (!(body.max_tokens > 8192)) return false;
+      body.max_tokens = 8192;
+      return true;
+    }],
+    'remove-reasoning': ['移除 output_config/thinking', () => {
+      if (!body.output_config && !body.thinking) return false;
+      delete body.output_config;
+      delete body.thinking;
+      return true;
+    }],
   };
-
-  let upRes;
   try {
-    upRes = await sendOnce(outBody);
-    ttfbMs = Date.now() - startedAt;
+    for (const step of TRANSLATION_FALLBACK_STEPS) {
+      if (!enabled.includes(step)) continue;
+      if (st.upRes.statusCode !== 404 || !/model_unavailable/i.test(errText)) break;
+      const [label, mutate] = mutations[step];
+      if (!mutate()) continue;
+      st.translationFallbacks.push(step);
+      warn(`${st.acctTag} 上游 404 model_unavailable（${label}），自动降级重试 model=${body.model}`);
+      st.upRes = await sendUpstream(st, Buffer.from(JSON.stringify(body)));
+      errText = st.upRes.statusCode === 404 ? await readStreamText(st.upRes) : null;
+    }
   } catch (err) {
     invalidateTarget();
-    countErr();
-    return fail503(res, `upstream error: ${err.code || err.message}`);
+    st.countErr();
+    fail503(st.res, `upstream error: ${err.code || err.message}`);
+    return true;
   }
+  if (st.upRes.statusCode === 404) st.prefetchedErrorText = errText;
+  return false;
+}
 
-  if (upRes.statusCode === 400 && cleanBody && hadSampling) {
-    const firstError = await readStreamText(upRes);
-    if (hadSampling && /temperature|top_p|top_k/i.test(firstError) && !/credit balance/i.test(firstError)) {
-      // 仅在明确指出采样参数时重试一次，含混 400 不自动重放。
-      delete cleanBody.temperature; delete cleanBody.top_p; delete cleanBody.top_k;
-      upRes = await sendOnce(Buffer.from(JSON.stringify(cleanBody)));
-      ctx.counters.sampling_retried++;
-    } else {
-      if (/credit balance/i.test(firstError)) {
-        if (cfg.backoff?.enabled) {
-          ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
-        }
-        countErr();
-        warn(`${acctTag} 上游 400 credit balance —— 转为 503`);
-        return fail503(res, 'upstream credit unavailable');
-      }
-      countErr();
-      const buf = Buffer.from(firstError);
-      res.writeHead(400, mergedHeaders(upRes.headers, { 'content-length': buf.length }));
-      return res.end(buf);
-    }
-  }
-  let prefetchedErrorText = null;
-  const translationFallbacks = [];
-  if (upRes.statusCode === 404 && translatedFrom && cleanBody) {
-    let errText = await readStreamText(upRes);
-    const tryFallback = async (step, label, mutate) => {
-      if (upRes.statusCode !== 404 || !/model_unavailable/i.test(errText)) return;
-      if (!mutate()) return;
-      translationFallbacks.push(step);
-      warn(`${acctTag} 上游 404 model_unavailable（${label}），自动降级重试 model=${cleanBody.model}`);
-      upRes = await sendOnce(Buffer.from(JSON.stringify(cleanBody)));
-      if (upRes.statusCode === 404) errText = await readStreamText(upRes);
-      else errText = null;
-    };
-    try {
-      await tryFallback('adaptive-thinking', '补齐 thinking.type=adaptive', () => {
-        if (!cleanBody.output_config || cleanBody.thinking || cleanBody.output_config.effort === 'off') return false;
-        cleanBody.thinking = { type: 'adaptive' };
-        return true;
-      });
-      // Try the smaller budget while reasoning is still present. Removing it
-      // first skips requests that require both adaptive thinking and the cap.
-      await tryFallback('max-tokens-8192', '降级 max_tokens=8192', () => {
-        if (!(cleanBody.max_tokens > 8192)) return false;
-        cleanBody.max_tokens = 8192;
-        return true;
-      });
-      await tryFallback('remove-reasoning', '移除 output_config/thinking', () => {
-        if (!cleanBody.output_config && !cleanBody.thinking) return false;
-        delete cleanBody.output_config;
-        delete cleanBody.thinking;
-        return true;
-      });
-    } catch (err) {
-      invalidateTarget();
-      countErr();
-      return fail503(res, `upstream error: ${err.code || err.message}`);
-    }
-    if (upRes.statusCode === 404) prefetchedErrorText = errText;
-  }
-  const status = upRes.statusCode;
-  ctx.lastUpstreamAt = Date.now();   // 任何上游交互都算活动：local_only 静默期由此重新计时
-  if (status >= 200 && status < 300) {
-    ctx.lastUpstreamOkAt = Date.now();   // 健康循环据此省掉紧随其后的合成探测
-    if (ctx.keepalive && target.is_keepalive) ctx.keepalive.authFails = 0;
-  }
+/** 403 的响应体/错误头是否指向凭证本身（票据、token、签名、登录），而不是这一条请求被拒。 */
+const CREDENTIAL_403 = /ticket|token|signature|unauthori[sz]ed|unauthenticated|credential|expired|login|reauth|invalid[_ ]auth|device/i;
 
-  // --- 上游 401/403 绝不透传（§2.4）：会把 sub2api 账号打成 error 态永久禁用 ---
-  if (status === 401 || status === 403) {
+/** 把上游错误体压成一行 "code: message"，不含提示词。 */
+function upstreamErrorSummary(text) {
+  try {
+    const j = JSON.parse(text);
+    const code = j?.error?.code || j?.error?.type || j?.code || '';
+    const msg = j?.error?.message || j?.message || '';
+    return [code, msg].filter(Boolean).join(': ').slice(0, 180);
+  } catch { return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 180); }
+}
+
+/**
+ * 上游 401/403 绝不透传（§2.4）：会把 sub2api 账号打成 error 态永久禁用，一律改成 503。
+ * relay 后端的 403 先看内容：只有指向凭证时才作废票据；「这条请求不被允许」类的 403
+ * 不能作废票据——否则账号自锁 30 秒，健康探测随之失败，sub2api 里整组账号被 PAUSE，
+ * 客户端看到的就是 No available accounts，恢复后下一条同样的请求又触发一轮。
+ */
+async function rejectUpstreamAuth(st) {
+  const status = st.upRes.statusCode;
+  if (status !== 401 && status !== 403) return false;
+  const { ctx, target, cleanBody, req } = st;
+  st.countErr();
+  if (!target.relay) {
     invalidateTarget();
-    countErr();
-    upRes.resume();
-    warn(`${acctTag} 上游 ${status} —— token 可能已失效，作废缓存并返回 503`);
+    st.upRes.resume();
+    warn(`${st.acctTag} 上游 ${status} —— token 可能已失效，作废缓存并返回 503`);
     // 进程活着不等于凭证活着：通知保活器，连续达到阈值它会主动重启会话
     if (ctx.keepalive && target.is_keepalive) ctx.keepalive.noteUpstreamAuthFail();
-    return fail503(res, `upstream auth failed (${status}); token invalidated`);
+    fail503(st.res, `upstream auth failed (${status}); token invalidated`);
+    return true;
   }
+  let text = '';
+  try { text = await readStreamText(st.upRes); } catch { /* 读不到 body 也要回 503 */ }
+  const summary = upstreamErrorSummary(text);
+  const marker = String(st.upRes.headers['x-mirasim-error'] || '');
+  const credential = status === 401 || CREDENTIAL_403.test(`${marker} ${summary}`);
+  // 401 已由 RelayClient 自己作废票据；403 只有指向凭证时才作废。
+  if (status === 403 && credential) target.relay.invalidateTicket?.();
+  const shape = requestShapeSummary(cleanBody, req);
+  warn(`${st.acctTag} 上游 ${status} ${st.pathname}${st.translatedFrom ? ` (→${st.wirePath})` : ''} model=${cleanBody?.model || '-'}`
+    + `${shape ? ` [${shape}]` : ''}${marker ? ` x-mirasim-error=${marker}` : ''}：${summary || '(空响应)'}`
+    + (credential ? ' —— 判定为凭证问题，已作废票据，返回 503' : ' —— 判定为本次请求被拒，保留票据，返回 503'));
+  logFailure(st.cfg, { status, ua: req.headers['user-agent'] ?? null, sent: truncLog(cleanBody ?? '(非JSON,未解析)'), upstream: truncLog(text) });
+  fail503(st.res, credential
+    ? `upstream auth failed (${status}); ticket invalidated`
+    : `upstream refused this request (${status})${summary ? `: ${summary}` : ''}`);
+  return true;
+}
 
-  const applyRateBackoff = (st, headersObj) => {
-    if (!cfg.backoff?.enabled) {
-      warn(`${acctTag} 上游 ${st}（本地冷却已关闭，直接透传）`);
-      return;
-    }
-    const sec = st === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
-    const retryAfter = String(headersObj?.['retry-after'] || '');
-    const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
-    const waitSec = cfg.backoff.max_sec > 0 ? Math.min(Math.max(sec, retrySec), cfg.backoff.max_sec) : Math.max(sec, retrySec);
-    if (waitSec > 0) ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + waitSec * 1000);
-    warn(`${acctTag} 上游 ${st} —— 本地退避 ${Math.round(waitSec)}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
-  };
-
-  // --- GET /v1/models on relay: fallback to /v1/model-roster on 429/5xx ---
-  // Mirasim's /v1/models returns 429 credit_exhausted_shared when the personal shared
-  // pool is exhausted, while /v1/model-roster continues answering 200 with the routable
-  // catalog. Falling back keeps reverse-proxy clients and sub2api model sync working
-  // without tripping an hour-long backoff on a read-only catalog lookup.
-  if (req.method === 'GET' && wirePath === '/v1/models' && target.relay && (status === 429 || status >= 500)) {
-    const text = await readStreamText(upRes);
-    const roster = await fetchRoster(cfg, ctx).catch(() => null);
-    const allIds = roster ? rosterIds(roster) : [];
-    const kept = allIds.filter((id) => isModelAllowed(id, cfg));
-    if (kept.length) {
-      ctx.counters.models_filtered += allIds.length - kept.length;
-      ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
-      const out = Buffer.from(JSON.stringify({
-        object: 'list',
-        data: kept.map((id) => ({ id, object: 'model', created: 0, owned_by: 'mirasim' })),
-      }), 'utf8');
-      countOk();
-      res.writeHead(200, {
-        'content-type': 'application/json; charset=utf-8',
-        'content-length': out.length,
-        'x-mirasim-catalog-source': 'roster',
-      });
-      return res.end(out);
-    }
-    if (status === 429 || status === 529) applyRateBackoff(status, upRes.headers);
-    countErr();
-    const buf = Buffer.from(text, 'utf8');
-    res.writeHead(status, mergedHeaders(upRes.headers, { 'content-length': buf.length }));
-    return res.end(buf);
+function applyRateBackoff(st, status, headersObj) {
+  const { cfg, ctx } = st;
+  if (!cfg.backoff?.enabled) {
+    warn(`${st.acctTag} 上游 ${status}（本地冷却已关闭，直接透传）`);
+    return;
   }
+  const sec = status === 429 ? cfg.backoff.on_429_sec : cfg.backoff.on_529_sec;
+  const retryAfter = String(headersObj?.['retry-after'] || '');
+  const retrySec = /^\d+$/.test(retryAfter) ? Number(retryAfter) : Math.max(0, (Date.parse(retryAfter) - Date.now()) / 1000) || 0;
+  const waitSec = cfg.backoff.max_sec > 0 ? Math.min(Math.max(sec, retrySec), cfg.backoff.max_sec) : Math.max(sec, retrySec);
+  if (waitSec > 0) ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + waitSec * 1000);
+  warn(`${st.acctTag} 上游 ${status} —— 本地退避 ${Math.round(waitSec)}s（同时把状态码透传给 sub2api，它会按 TTL 处理）`);
+}
 
-  if (status === 429 || status === 529) applyRateBackoff(status, upRes.headers);
+function writeBuffered(st, status, text, extraHeaders = {}) {
+  const buf = Buffer.from(text, 'utf8');
+  st.res.writeHead(status, mergedHeaders(st.upRes.headers, { ...extraHeaders, 'content-length': buf.length }));
+  st.res.end(buf);
+  return true;
+}
 
-  // --- /v1/messages / /v1/responses / /v1/chat/completions 的其他 4xx:缓冲下来记失败日志,再原样回客户端 ---
-  // relay 的报错不指名字段,不留载荷根本没法排。4xx body 都很小,缓冲无压力。
-  if (status >= 400 && status < 500 && status !== 429 && (wirePath === '/v1/messages' || isResponses || isChatCompletions)) {
-    const text = prefetchedErrorText !== null ? prefetchedErrorText : await readStreamText(upRes);
-    if (status === 400 && /credit balance/i.test(text)) {
-      if (cfg.backoff?.enabled) {
-        ctx.backoffUntil = Math.max(ctx.backoffUntil, Date.now() + cfg.backoff.max_sec * 1000);
-      }
-      countErr();
-      warn(`${acctTag} 上游 400 credit balance —— 转为 503`);
-      return fail503(res, 'upstream credit unavailable');
-    }
-    let summary = '';
-    try {
-      const j = JSON.parse(text);
-      const code = j?.error?.code || j?.error?.type || j?.code || '';
-      const msg = j?.error?.message || j?.message || '';
-      summary = [code, msg].filter(Boolean).join(': ').slice(0, 180);
-    } catch { summary = text.replace(/\s+/g, ' ').trim().slice(0, 180); }
-    const toolNames = Array.isArray(cleanBody?.tools) ? cleanBody.tools.map((t) => t?.name).filter(Boolean).slice(0, 6).join(',') : '';
-    const shape = cleanBody ? [
-      `keys=[${Object.keys(cleanBody).join(',')}]`,
-      `stream=${Boolean(cleanBody.stream)}`,
-      `max=${cleanBody.max_tokens ?? '-'}`,
-      `sys=${Array.isArray(cleanBody.system) ? cleanBody.system.length : (cleanBody.system ? 1 : 0)}`,
-      `msgs=${Array.isArray(cleanBody.messages) ? cleanBody.messages.length : 0}`,
-      `tools=${Array.isArray(cleanBody.tools) ? cleanBody.tools.length : 0}${toolNames ? `(${toolNames})` : ''}`,
-      cleanBody.tool_choice ? `tc=${cleanBody.tool_choice.type || 'custom'}` : null,
-      cleanBody.output_config?.effort ? `effort=${cleanBody.output_config.effort}` : null,
-      req.headers['user-agent'] ? `in_ua=${String(req.headers['user-agent']).slice(0, 48)}` : null,
-    ].filter(Boolean).join(' ') : '';
-    warn(`${acctTag} 上游 ${status} ${pathname}${translatedFrom ? ` (→${wirePath})` : ''} model=${cleanBody?.model || '-'}${shape ? ` [${shape}]` : ''}：${summary || '(空响应)'}`);
-    logFailure(cfg, {
-      status, ua: req.headers['user-agent'] ?? null,
-      sent: truncLog(cleanBody ?? '(非JSON,未解析)'), upstream: truncLog(text),
+/**
+ * GET /v1/models on relay: fallback to /v1/model-roster on 429/5xx.
+ * Mirasim's /v1/models returns 429 credit_exhausted_shared when the personal shared
+ * pool is exhausted, while /v1/model-roster continues answering 200 with the routable
+ * catalog. Falling back keeps reverse-proxy clients and sub2api model sync working
+ * without tripping an hour-long backoff on a read-only catalog lookup.
+ */
+async function respondModelsRosterFallback(st) {
+  const { req, res, cfg, ctx, target } = st;
+  const status = st.upRes.statusCode;
+  if (!(req.method === 'GET' && st.wirePath === '/v1/models' && target.relay && (status === 429 || status >= 500))) return false;
+  const text = await readStreamText(st.upRes);
+  const roster = await fetchRoster(cfg, ctx).catch(() => null);
+  const allIds = roster ? rosterIds(roster) : [];
+  const kept = allIds.filter((id) => isModelAllowed(id, cfg));
+  if (kept.length) {
+    ctx.counters.models_filtered += allIds.length - kept.length;
+    ctx.counters.roster_fallback = (ctx.counters.roster_fallback || 0) + 1;
+    const out = Buffer.from(JSON.stringify({
+      object: 'list',
+      data: kept.map((id) => ({ id, object: 'model', created: 0, owned_by: 'mirasim' })),
+    }), 'utf8');
+    st.countOk();
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': out.length,
+      'x-mirasim-catalog-source': 'roster',
     });
-    countErr();
-    const buf = Buffer.from(text, 'utf8');
-    res.writeHead(status, mergedHeaders(upRes.headers, { 'content-length': buf.length }));
-    res.end(buf);
-    return;
+    res.end(out);
+    return true;
   }
+  if (status === 429 || status === 529) applyRateBackoff(st, status, st.upRes.headers);
+  st.countErr();
+  return writeBuffered(st, status, text);
+}
 
-  // --- GET /v1/models：按白名单/黑名单过滤 ---
-  // sub2api sync-upstream 注册进账号模型列表的就是这份响应；放进去一个实际不可路由
-  // （或本地禁用）的模型，sub2api 就会把对应的用户请求送过来吃 400。
-  if (req.method === 'GET' && wirePath === '/v1/models' && status === 200) {
-    const text = await readStreamText(upRes);
+/** 不含提示词的请求结构摘要，附在上游 4xx 告警里定位被拒字段。 */
+function requestShapeSummary(cleanBody, req) {
+  if (!cleanBody) return '';
+  const toolNames = Array.isArray(cleanBody.tools) ? cleanBody.tools.map((t) => t?.name).filter(Boolean).slice(0, 6).join(',') : '';
+  return [
+    `keys=[${Object.keys(cleanBody).join(',')}]`,
+    `stream=${Boolean(cleanBody.stream)}`,
+    `max=${cleanBody.max_tokens ?? '-'}`,
+    `sys=${Array.isArray(cleanBody.system) ? cleanBody.system.length : (cleanBody.system ? 1 : 0)}`,
+    `msgs=${Array.isArray(cleanBody.messages) ? cleanBody.messages.length : 0}`,
+    `tools=${Array.isArray(cleanBody.tools) ? cleanBody.tools.length : 0}${toolNames ? `(${toolNames})` : ''}`,
+    cleanBody.tool_choice ? `tc=${cleanBody.tool_choice.type || 'custom'}` : null,
+    cleanBody.output_config?.effort ? `effort=${cleanBody.output_config.effort}` : null,
+    req.headers['user-agent'] ? `in_ua=${String(req.headers['user-agent']).slice(0, 48)}` : null,
+  ].filter(Boolean).join(' ');
+}
+
+/**
+ * /v1/messages / /v1/responses / /v1/chat/completions 的其他 4xx：缓冲下来记失败日志，再原样回客户端。
+ * relay 的报错不指名字段，不留载荷根本没法排。4xx body 都很小，缓冲无压力。
+ */
+async function respondUpstreamClientError(st) {
+  const status = st.upRes.statusCode;
+  if (!(status >= 400 && status < 500 && status !== 429 && (st.wirePath === '/v1/messages' || st.isResponses || st.isChatCompletions))) return false;
+  const { req, cfg, cleanBody } = st;
+  const text = st.prefetchedErrorText !== null ? st.prefetchedErrorText : await readStreamText(st.upRes);
+  if (status === 400 && /credit balance/i.test(text)) return failCreditBalance(st);
+  const summary = upstreamErrorSummary(text);
+  const deepseekTools = status === 404 && /model_unavailable/i.test(text) && isDeepseekToolRequest(cleanBody);
+  const shape = requestShapeSummary(cleanBody, req);
+  const tried = st.translationFallbacks.length ? ` 已尝试降级=${st.translationFallbacks.join(',')}` : '';
+  warn(`${st.acctTag} 上游 ${status} ${st.pathname}${st.translatedFrom ? ` (→${st.wirePath})` : ''} model=${cleanBody?.model || '-'}${shape ? ` [${shape}]` : ''}${tried}：${summary || '(空响应)'}`);
+  logFailure(cfg, {
+    status, ua: req.headers['user-agent'] ?? null,
+    sent: truncLog(cleanBody ?? '(非JSON,未解析)'), upstream: truncLog(text),
+  });
+  st.countErr();
+  if (deepseekTools) {
+    warn(`${st.acctTag} deepseek 带 tools 被上游拒绝（已知上游限制，未做降级重试）`);
+    let out = text;
     try {
       const j = JSON.parse(text);
-      const list = catalogRows(j);
-      const kept = list.filter((m) => isModelAllowed(typeof m === 'string' ? m : m?.id, cfg));
-      const filtered = kept.length !== list.length;
-      ctx.counters.models_filtered += list.length - kept.length;
-      // With the default policy the catalog is forwarded byte-for-byte. This
-      // keeps model metadata, ordering and number formatting identical to the
-      // Mirasim response. JSON is rebuilt only when an explicit local policy
-      // actually removes an entry.
-      const out = filtered ? Buffer.from(JSON.stringify(replaceCatalogRows(j, kept)), 'utf8') : Buffer.from(text, 'utf8');
-      if (target.relay) target.relay.ready = kept.length > 0;
-        countOk();
-        res.writeHead(200, mergedHeaders(upRes.headers, {
-          'content-type': 'application/json; charset=utf-8', 'content-length': out.length,
-        }));
-        res.end(out);
-    } catch {
-      if (target.relay) target.relay.ready = false;
-      countErr();
-      return fail503(res, 'invalid upstream model catalog');
-    }
-    return;
-  }
-
-  // --- /v2 space credit：按节点返回额度，只读 ---
-  // 归一化后返回，不把上游原始字段名泄漏给调用方，也不隐藏我们读不懂的部分：
-  // unknown 字段直接丢弃，绝不编造数值。
-  if (req.method === 'GET' && spaceRoute) {
-    const text = await readStreamText(upRes);
-    if (status !== 200) {
-      countErr();
-      const buf = Buffer.from(text, 'utf8');
-      res.writeHead(status, mergedHeaders(upRes.headers, { 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length }));
-      return res.end(buf);
-    }
-    try {
-      let out;
-      if (spaceRoute.kind === 'seats') {
-        out = { source: 'Mirasim /v2/machines/member-seats', observed_at: new Date().toISOString(), spaces: summarizeNodes(JSON.parse(text)) };
-      } else if (spaceRoute.kind === 'machines') {
-        const parsed = JSON.parse(text);
-        out = { source: 'Mirasim /v2/machines', observed_at: new Date().toISOString(),
-          machines: (isPlainObject(parsed) && Array.isArray(parsed.machines) ? parsed.machines : [])
-            .filter((m) => isPlainObject(m) && typeof m.nodeId === 'string')
-            .map((m) => ({ node_id: m.nodeId, name: typeof m.name === 'string' ? m.name.slice(0, 128) : null,
-              platform: typeof m.platform === 'string' ? m.platform : null, online: m.online === true,
-              app_version: typeof m.appVersion === 'string' ? m.appVersion.slice(0, 32) : null })) };
-      } else {
-        out = { source: 'Mirasim /v2/machines/<node>/credit', observed_at: new Date().toISOString(), credit: summarizeCredit(JSON.parse(text)) };
+      if (isPlainObject(j?.error)) {
+        j.error.message = `${DEEPSEEK_TOOLS_HINT} (upstream: ${j.error.message || 'model_unavailable'})`;
+        out = JSON.stringify(j);
       }
-      const buf = Buffer.from(JSON.stringify(out, null, 2) + '\n', 'utf8');
-      countOk();
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length, 'cache-control': 'no-store' });
-      return res.end(buf);
-    } catch (err) {
-      countErr();
-      return fail503(res, `invalid space credit response: ${err.message}`);
-    }
+    } catch { /* 非 JSON 原样返回 */ }
+    return writeBuffered(st, status, out, { 'content-type': 'application/json; charset=utf-8', 'x-mirasim-bridge-hint': 'deepseek-tools-unavailable' });
   }
+  return writeBuffered(st, status, text);
+}
 
-  // --- /v2 space credit：按节点返回额度，只读 ---
-  // 归一化后返回，不把上游原始字段名泄漏给调用方，也不隐藏我们读不懂的部分：
-  // unknown 字段直接丢弃，绝不编造数值。
-  if (status === 200 && translatedFrom) {
-    const fallbackHeaders = translationFallbacks.length
-      ? { 'x-mirasim-bridge-fallback': translationFallbacks.join(', ') }
-      : {};
-    const requestId = crypto.randomBytes(8).toString('hex');
-    const isSse = /text\/event-stream/i.test(upRes.headers['content-type'] || '');
-    if (isSse) {
-      const eventHeaders = {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache, no-transform',
-        'x-accel-buffering': 'no',
-        ...fallbackHeaders,
-      };
-      const record = (code, details) => {
-        ctx.lastStreamError = { code, request_id: requestId, model: String(cleanBody?.model || '').slice(0, 160), protocol: translatedFrom, at: new Date().toISOString(),
-          ...(details ? { upstream_code: details.code, param: details.param } : {}) };
-        warn('stream_failure ' + JSON.stringify(ctx.lastStreamError));
-      };
-      try {
-        if (upRes.headers['content-encoding'] && upRes.headers['content-encoding'] !== 'identity') throw Object.assign(Error('unexpected encoding'), { code: 'upstream_stream_encoding' });
-        const pipeFn = translatedFrom === 'chat_completions' ? pipeMessagesToChatCompletions : pipeMessagesToResponses;
-        const ok = await pipeFn(upRes, res, {
-          model: cleanBody?.model || '',
-          includeUsage: translatedIncludeUsage,
-          begin: () => res.writeHead(200, eventHeaders),
-          firstEventTimeoutMs: cfg.forward.upstream_headers_timeout_ms,
-          onServed: (served) => noteServedModel(ctx, cfg, cleanBody?.model, served),
-          onEvent: observeUsage,
-        });
-        if (ok) countOk();
-        else { countErr(); record('upstream_stream_error'); }
-      } catch (err) {
-        countErr();
-        if (!res.destroyed) {
-          const code = /^upstream_stream_[a-z_]+$/.test(err.code || '') ? err.code : 'upstream_stream_interrupted';
-          record(code, err.upstream);
-          if (!res.headersSent) {
-            if (err.status === 400 && err.upstream) fail400(res, err.upstream);
-            else fail503(res, code);
-          } else if (translatedFrom === 'chat_completions') {
-            const error = err.upstream || { type: 'api_error', code, message: 'mirasim-bridge: ' + code };
-            res.end('data: ' + JSON.stringify({ error }) + '\n\n');
-          } else {
-            endWithStreamError(res, 'responses', code, err.upstream);
-          }
-        }
-      } finally { upRes.destroy(); }
-      return;
-    }
-    const raw = await readStreamText(upRes);
-    let msg;
-    try { msg = JSON.parse(raw); }
-    catch {
-      countErr();
-      return fail503(res, 'invalid upstream messages response');
-    }
-    try { usage?.json(msg); } catch {}
-    if (noteServedModel(ctx, cfg, cleanBody?.model, msg?.model)) {
-      countErr();
-      return fail503(res, 'upstream_stream_model_fallback');
-    }
-    const converted = translatedFrom === 'chat_completions'
-      ? messagesJsonToChatCompletion(msg, cleanBody?.model || '')
-      : messagesJsonToResponse(msg, cleanBody?.model || '');
-    const out = Buffer.from(JSON.stringify(converted), 'utf8');
-    countOk();
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': out.length, ...fallbackHeaders });
-    return res.end(out);
+/**
+ * GET /v1/models：按白名单/黑名单过滤。
+ * sub2api sync-upstream 注册进账号模型列表的就是这份响应；放进去一个实际不可路由
+ * （或本地禁用）的模型，sub2api 就会把对应的用户请求送过来吃 400。
+ */
+async function respondModelCatalog(st) {
+  const { req, res, cfg, ctx, target } = st;
+  if (!(req.method === 'GET' && st.wirePath === '/v1/models' && st.upRes.statusCode === 200)) return false;
+  const text = await readStreamText(st.upRes);
+  try {
+    const j = JSON.parse(text);
+    const list = catalogRows(j);
+    const kept = list.filter((m) => isModelAllowed(typeof m === 'string' ? m : m?.id, cfg));
+    const filtered = kept.length !== list.length;
+    ctx.counters.models_filtered += list.length - kept.length;
+    // With the default policy the catalog is forwarded byte-for-byte. This
+    // keeps model metadata, ordering and number formatting identical to the
+    // Mirasim response. JSON is rebuilt only when an explicit local policy
+    // actually removes an entry.
+    const out = filtered ? Buffer.from(JSON.stringify(replaceCatalogRows(j, kept)), 'utf8') : Buffer.from(text, 'utf8');
+    if (target.relay) target.relay.ready = kept.length > 0;
+    st.countOk();
+    res.writeHead(200, mergedHeaders(st.upRes.headers, {
+      'content-type': 'application/json; charset=utf-8', 'content-length': out.length,
+    }));
+    res.end(out);
+  } catch {
+    if (target.relay) target.relay.ready = false;
+    st.countErr();
+    fail503(res, 'invalid upstream model catalog');
   }
+  return true;
+}
 
-  if (status === 200 && !translatedFrom && wirePath === '/v1/responses' && !responsesStream) {
-    const raw = await readStreamText(upRes);
-    // Observe the upstream frames even when aggregation fails or the model is refused.
-    if (raw.trimStart().startsWith('{')) { try { usage?.json(JSON.parse(raw)); } catch {} }
-    else { try { new TerminalEvents('responses', observeUsage).push(Buffer.from(raw)); } catch {} }
-    let response;
-    try { response = aggregateResponses(raw); }
-    catch (err) {
-      countErr();
-      ctx.lastStreamError = { code: err.code || 'upstream_stream_invalid_response', request_id: crypto.randomBytes(8).toString('hex'),
-        model: String(cleanBody?.model || '').slice(0, 160), protocol: 'responses', at: new Date().toISOString(),
-        ...(err.upstream ? { upstream_code: err.upstream.code, param: err.upstream.param } : {}) };
-      if (err.status === 400 && err.upstream) return fail400(res, err.upstream);
-      return fail503(res, err.code || 'upstream_stream_invalid_response');
-    }
-    observeUsage({ response });
-    if (noteServedModel(ctx, cfg, cleanBody?.model, response.model)) {
-      countErr();
-      return fail503(res, 'upstream_stream_model_fallback');
-    }
-    const out = Buffer.from(JSON.stringify(response));
-    countOk();
-    res.writeHead(200, mergedHeaders(upRes.headers, { 'content-type': 'application/json', 'content-length': out.length }));
-    return res.end(out);
+/**
+ * /v2 space credit：按节点返回额度，只读。
+ * 归一化后返回，不把上游原始字段名泄漏给调用方，也不隐藏我们读不懂的部分：
+ * unknown 字段直接丢弃，绝不编造数值。
+ */
+async function respondSpaceCredit(st) {
+  const { req, res, spaceRoute } = st;
+  if (!(req.method === 'GET' && spaceRoute)) return false;
+  const status = st.upRes.statusCode;
+  const text = await readStreamText(st.upRes);
+  if (status !== 200) {
+    st.countErr();
+    return writeBuffered(st, status, text, { 'content-type': 'application/json; charset=utf-8' });
   }
+  try {
+    const observed_at = new Date().toISOString();
+    let out;
+    if (spaceRoute.kind === 'seats') {
+      out = { source: 'Mirasim /v2/machines/member-seats', observed_at, spaces: summarizeNodes(JSON.parse(text)) };
+    } else if (spaceRoute.kind === 'machines') {
+      const parsed = JSON.parse(text);
+      out = { source: 'Mirasim /v2/machines', observed_at,
+        machines: (isPlainObject(parsed) && Array.isArray(parsed.machines) ? parsed.machines : [])
+          .filter((m) => isPlainObject(m) && typeof m.nodeId === 'string')
+          .map((m) => ({ node_id: m.nodeId, name: typeof m.name === 'string' ? m.name.slice(0, 128) : null,
+            platform: typeof m.platform === 'string' ? m.platform : null, online: m.online === true,
+            app_version: typeof m.appVersion === 'string' ? m.appVersion.slice(0, 32) : null })) };
+    } else {
+      out = { source: 'Mirasim /v2/machines/<node>/credit', observed_at, credit: summarizeCredit(JSON.parse(text)) };
+    }
+    const buf = Buffer.from(JSON.stringify(out, null, 2) + '\n', 'utf8');
+    st.countOk();
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': buf.length, 'cache-control': 'no-store' });
+    res.end(buf);
+  } catch (err) {
+    st.countErr();
+    fail503(res, `invalid space credit response: ${err.message}`);
+  }
+  return true;
+}
 
-  if (status === 200 && req.method === 'POST' && /text\/event-stream/i.test(upRes.headers['content-type'] || '')
-      && ['/v1/messages', '/v1/responses'].includes(wirePath)) {
-    const eventHeaders = mergedHeaders(upRes.headers);
-    delete eventHeaders['content-length']; // Terminal events can finish before the upstream body/EOF.
-    const kind = wirePath === '/v1/messages' ? 'messages' : 'responses';
-    const requestId = crypto.randomBytes(8).toString('hex');
-    eventHeaders['x-accel-buffering'] = 'no';
-    eventHeaders['cache-control'] = 'no-cache, no-transform';
-    const record = (code, details) => {
-      ctx.lastStreamError = { code, request_id: requestId, model: String(cleanBody?.model || '').slice(0, 160), protocol: kind, at: new Date().toISOString(),
-        ...(details ? { upstream_code: details.code, param: details.param } : {}) };
-      warn('stream_failure ' + JSON.stringify(ctx.lastStreamError));
+/**
+ * 流式响应的统一收尾：成功计数；失败记 ctx.lastStreamError，头未发时回 400/503，
+ * 头已发时交给 endLate 按协议写一个错误终止事件。
+ */
+async function streamWithRecovery(st, protocol, run, endLate) {
+  const { res, ctx, upRes } = st;
+  const requestId = crypto.randomBytes(8).toString('hex');
+  const record = (code, details) => {
+    ctx.lastStreamError = { code, request_id: requestId, model: String(st.cleanBody?.model || '').slice(0, 160), protocol, at: new Date().toISOString(),
+      ...(details ? { upstream_code: details.code, param: details.param } : {}) };
+    warn('stream_failure ' + JSON.stringify(ctx.lastStreamError));
+  };
+  try {
+    if (upRes.headers['content-encoding'] && upRes.headers['content-encoding'] !== 'identity') throw Object.assign(Error('unexpected encoding'), { code: 'upstream_stream_encoding' });
+    const ok = await run();
+    if (ok) st.countOk();
+    else { st.countErr(); record('upstream_stream_error'); }
+  } catch (err) {
+    st.countErr();
+    if (!res.destroyed) {
+      const code = /^upstream_stream_[a-z_]+$/.test(err.code || '') ? err.code : 'upstream_stream_interrupted';
+      record(code, err.upstream);
+      if (!res.headersSent) {
+        if (err.status === 400 && err.upstream) fail400(res, err.upstream);
+        else fail503(res, code);
+      } else endLate(code, err.upstream);
+    }
+  } finally { upRes.destroy(); }
+  return true;
+}
+
+/** 200 的转译请求：Messages SSE/JSON 转回 OpenAI Chat Completions 或 Responses 格式。 */
+async function respondTranslated(st) {
+  const { res, cfg, ctx, cleanBody, translatedFrom, upRes } = st;
+  if (!(upRes.statusCode === 200 && translatedFrom)) return false;
+  const fallbackHeaders = st.translationFallbacks.length
+    ? { 'x-mirasim-bridge-fallback': st.translationFallbacks.join(', ') }
+    : {};
+  const model = cleanBody?.model || '';
+  if (/text\/event-stream/i.test(upRes.headers['content-type'] || '')) {
+    const eventHeaders = {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+      ...fallbackHeaders,
     };
-    try {
-      if (upRes.headers['content-encoding'] && upRes.headers['content-encoding'] !== 'identity') throw Object.assign(Error('unexpected encoding'), { code: 'upstream_stream_encoding' });
-      const ok = await pipeEvents(upRes, res, kind, {
-        begin: () => res.writeHead(status, eventHeaders),
-        firstEventTimeoutMs: cfg.forward.upstream_headers_timeout_ms,
-        onServed: (served) => noteServedModel(ctx, cfg, cleanBody?.model, served),
-        onEvent: observeUsage,
-      });
-      if (ok) countOk();
-      else { countErr(); record('upstream_stream_error'); }
-    } catch (err) {
-      countErr();
-      if (!res.destroyed) {
-        const code = /^upstream_stream_[a-z_]+$/.test(err.code || '') ? err.code : 'upstream_stream_interrupted';
-        record(code, err.upstream);
-        if (!res.headersSent) {
-          if (err.status === 400 && err.upstream) fail400(res, err.upstream);
-          else fail503(res, code);
-        } else endWithStreamError(res, kind, code, err.upstream);
-      }
-    } finally { upRes.destroy(); }
-    return;
+    const pipeFn = translatedFrom === 'chat_completions' ? pipeMessagesToChatCompletions : pipeMessagesToResponses;
+    return streamWithRecovery(st, translatedFrom, () => pipeFn(upRes, res, {
+      model,
+      includeUsage: st.translatedIncludeUsage,
+      begin: () => res.writeHead(200, eventHeaders),
+      firstEventTimeoutMs: cfg.forward.upstream_headers_timeout_ms,
+      onServed: (served) => noteServedModel(ctx, cfg, cleanBody?.model, served),
+      onEvent: st.observeUsage,
+    }), (code, upstream) => {
+      if (translatedFrom === 'chat_completions') {
+        const error = upstream || { type: 'api_error', code, message: 'mirasim-bridge: ' + code };
+        res.end('data: ' + JSON.stringify({ error }) + '\n\n');
+      } else endWithStreamError(res, 'responses', code, upstream);
+    });
   }
+  const raw = await readStreamText(upRes);
+  let msg;
+  try { msg = JSON.parse(raw); }
+  catch {
+    st.countErr();
+    fail503(res, 'invalid upstream messages response');
+    return true;
+  }
+  try { st.usage?.json(msg); } catch {}
+  if (noteServedModel(ctx, cfg, cleanBody?.model, msg?.model)) {
+    st.countErr();
+    fail503(res, 'upstream_stream_model_fallback');
+    return true;
+  }
+  const converted = translatedFrom === 'chat_completions'
+    ? messagesJsonToChatCompletion(msg, model)
+    : messagesJsonToResponse(msg, model);
+  const out = Buffer.from(JSON.stringify(converted), 'utf8');
+  st.countOk();
+  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': out.length, ...fallbackHeaders });
+  res.end(out);
+  return true;
+}
 
-  // --- 其余一切：原样转发（SSE 流式也走这条，pipe 自带背压）---
-  // A bounded side buffer for non-streamed usage; forwarding bytes stays unchanged.
+/** 客户端要非流式的 /v1/responses：把上游 SSE 聚合成一个 response 对象。 */
+async function respondAggregatedResponses(st) {
+  const { res, cfg, ctx, cleanBody, upRes } = st;
+  if (!(upRes.statusCode === 200 && !st.translatedFrom && st.wirePath === '/v1/responses' && !st.responsesStream)) return false;
+  const raw = await readStreamText(upRes);
+  // Observe the upstream frames even when aggregation fails or the model is refused.
+  if (raw.trimStart().startsWith('{')) { try { st.usage?.json(JSON.parse(raw)); } catch {} }
+  else { try { new TerminalEvents('responses', st.observeUsage).push(Buffer.from(raw)); } catch {} }
+  let response;
+  try { response = aggregateResponses(raw); }
+  catch (err) {
+    st.countErr();
+    ctx.lastStreamError = { code: err.code || 'upstream_stream_invalid_response', request_id: crypto.randomBytes(8).toString('hex'),
+      model: String(cleanBody?.model || '').slice(0, 160), protocol: 'responses', at: new Date().toISOString(),
+      ...(err.upstream ? { upstream_code: err.upstream.code, param: err.upstream.param } : {}) };
+    if (err.status === 400 && err.upstream) fail400(res, err.upstream);
+    else fail503(res, err.code || 'upstream_stream_invalid_response');
+    return true;
+  }
+  st.observeUsage({ response });
+  if (noteServedModel(ctx, cfg, cleanBody?.model, response.model)) {
+    st.countErr();
+    fail503(res, 'upstream_stream_model_fallback');
+    return true;
+  }
+  const out = Buffer.from(JSON.stringify(response));
+  st.countOk();
+  res.writeHead(200, mergedHeaders(upRes.headers, { 'content-type': 'application/json', 'content-length': out.length }));
+  res.end(out);
+  return true;
+}
+
+/** 原生 /v1/messages、/v1/responses SSE：逐事件转发，识别终止事件与模型替换。 */
+async function respondNativeStream(st) {
+  const { req, res, cfg, ctx, cleanBody, upRes, wirePath } = st;
+  const status = upRes.statusCode;
+  if (!(status === 200 && req.method === 'POST' && /text\/event-stream/i.test(upRes.headers['content-type'] || '')
+      && ['/v1/messages', '/v1/responses'].includes(wirePath))) return false;
+  const eventHeaders = mergedHeaders(upRes.headers);
+  delete eventHeaders['content-length']; // Terminal events can finish before the upstream body/EOF.
+  eventHeaders['x-accel-buffering'] = 'no';
+  eventHeaders['cache-control'] = 'no-cache, no-transform';
+  const kind = wirePath === '/v1/messages' ? 'messages' : 'responses';
+  return streamWithRecovery(st, kind, () => pipeEvents(upRes, res, kind, {
+    begin: () => res.writeHead(status, eventHeaders),
+    firstEventTimeoutMs: cfg.forward.upstream_headers_timeout_ms,
+    onServed: (served) => noteServedModel(ctx, cfg, cleanBody?.model, served),
+    onEvent: st.observeUsage,
+  }), (code, upstream) => endWithStreamError(res, kind, code, upstream));
+}
+
+/** 其余一切：原样转发（pipe 自带背压）。非流式用量用一个有上限的旁路缓冲观测，转发字节不变。 */
+async function pipePassthrough(st) {
+  const { res, upRes, usage } = st;
+  const status = upRes.statusCode;
   let usageChunks = [], usageBytes = 0, usageOverflow = false;
   if (usage && status === 200 && (!upRes.headers['content-encoding'] || upRes.headers['content-encoding'] === 'identity')) {
     upRes.on('data', chunk => {
@@ -3546,7 +3720,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       if (finished) return;
       finished = true;
       if (complete && usageChunks.length && !usageOverflow) { try { usage.json(JSON.parse(Buffer.concat(usageChunks).toString('utf8'))); } catch {} }
-      if (complete && status >= 200 && status < 400) countOk(); else countErr();
+      if (complete && status >= 200 && status < 400) st.countOk(); else st.countErr();
       if (!complete) res.destroy();
       done();
     };
@@ -3556,28 +3730,30 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     res.once('close', () => { if (!res.writableFinished) finish(false); });
     upRes.pipe(res);
   });
-  } finally {
-    if (kimiSlot) ctx.kimiInflight--;
-    res.removeListener('close', abort);
-    controller.abort();
-    if (usage && attempts) {
-      if (modelFamily(cleanBody.model) === 'gpt') ctx.lastGptRequest = {
-        at: new Date().toISOString(), protocol: usage.protocol, requested: cleanBody.model, served: usage.served,
-        sent_effort: cleanBody.reasoning?.effort || cleanBody.output_config?.effort || null,
-        effort_source: gptEffortSource || 'messages', reported_effort: reportedEffort, ok: outcome === 'ok',
-        input_items: Array.isArray(cleanBody.input) ? cleanBody.input.length : cleanBody.messages?.length || 0,
-        max_output_tokens: cleanBody.max_output_tokens ?? cleanBody.max_tokens ?? null,
-        context_management: Boolean(cleanBody.context_management), previous_response: Boolean(cleanBody.previous_response_id),
-        reasoning_tokens: usage.snapshot().reasoning_tokens,
-      };
-      // The response is already delivered. Accounting failure must not affect it.
-      await usageStoreFor(cfg, ctx).record({ model: cleanBody.model, served_model: usage.served, protocol: usage.protocol,
-        ok: outcome === 'ok', status: res.headersSent ? res.statusCode : null, elapsed_ms: Date.now() - startedAt, attempts, ...usage.snapshot() });
-    }
-    if (outcome) {
-      bumpHistory(ctx, outcome);
-      if (cleanBody?.model) recordLatency(ctx, cleanBody.model, { at: Date.now(), ok: outcome === 'ok', ttfb: ttfbMs, total: Date.now() - startedAt });
-    }
+}
+
+/** 释放并发槽、记录用量/延迟/最近 GPT 请求。响应已经发出，这里的失败不能影响它。 */
+async function finishProxyRequest(st) {
+  const { res, cfg, ctx, cleanBody, usage, attempts, outcome, startedAt } = st;
+  if (st.kimiSlot) ctx.kimiInflight--;
+  res.removeListener('close', st.abort);
+  st.controller.abort();
+  if (usage && attempts) {
+    if (modelFamily(cleanBody.model) === 'gpt') ctx.lastGptRequest = {
+      at: new Date().toISOString(), protocol: usage.protocol, requested: cleanBody.model, served: usage.served,
+      sent_effort: cleanBody.reasoning?.effort || cleanBody.output_config?.effort || null,
+      effort_source: st.gptEffortSource || 'messages', reported_effort: st.reportedEffort, ok: outcome === 'ok',
+      input_items: Array.isArray(cleanBody.input) ? cleanBody.input.length : cleanBody.messages?.length || 0,
+      max_output_tokens: cleanBody.max_output_tokens ?? cleanBody.max_tokens ?? null,
+      context_management: Boolean(cleanBody.context_management), previous_response: Boolean(cleanBody.previous_response_id),
+      reasoning_tokens: usage.snapshot().reasoning_tokens,
+    };
+    await usageStoreFor(cfg, ctx).record({ model: cleanBody.model, served_model: usage.served, protocol: usage.protocol,
+      ok: outcome === 'ok', status: res.headersSent ? res.statusCode : null, elapsed_ms: Date.now() - startedAt, attempts, ...usage.snapshot() });
+  }
+  if (outcome) {
+    bumpHistory(ctx, outcome);
+    if (cleanBody?.model) recordLatency(ctx, cleanBody.model, { at: Date.now(), ok: outcome === 'ok', ttfb: st.ttfbMs, total: Date.now() - startedAt });
   }
 }
 
@@ -4268,6 +4444,85 @@ async function cmdTest(cfg, args) {
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
   if (!result.ok) process.exitCode = 1;
   return result;
+}
+
+/**
+ * probe-shape 的请求变体：在一条最小 "hi" 请求上每次只多带一个字段，找出哪个字段让上游
+ * 从 200 变成 4xx（例如 dsh 带 tools/system 时 404 model_unavailable，而 sub2api 测试 200）。
+ * 字段形状照 deepseek-harness 实际发出的请求（见 0.9.15 线上日志的请求结构摘要）。
+ */
+function probeShapeVariants(model) {
+  const hi = [{ role: 'user', content: 'hi' }];
+  const system = 'You are a coding agent running in a terminal. Answer briefly.';
+  const tool = { name: 'run_code', description: 'Run a shell command and return its output.',
+    input_schema: { type: 'object', properties: { command: { type: 'string', description: 'Command to run' } }, required: ['command'] } };
+  const reasoning = { thinking: { type: 'adaptive' }, output_config: { effort: 'high' } };
+  const base = { model, max_tokens: 64, stream: true, messages: hi };
+  const msg = (name, extra, note) => ({ name, path: '/v1/messages', note, body: { ...base, ...extra } });
+  const chatTool = { type: 'function', function: { name: tool.name, description: tool.description, parameters: tool.input_schema } };
+  const chatBase = { model, stream: true, max_completion_tokens: 64, messages: [{ role: 'system', content: system }, ...hi] };
+  return [
+    msg('base', {}, '最小请求，对应 sub2api 测试'),
+    msg('+system', { system }),
+    msg('+tools', { tools: [tool] }),
+    msg('+max_tokens=128000', { max_tokens: 128000 }),
+    msg('+thinking/effort', reasoning),
+    msg('system+tools', { system, tools: [tool] }, '0.9.14 三步降级之后还剩下的形状'),
+    msg('all-but-tools', { system, max_tokens: 128000, ...reasoning }),
+    msg('all-but-system', { tools: [tool], max_tokens: 128000, ...reasoning }),
+    msg('all', { system, tools: [tool], max_tokens: 128000, ...reasoning }, 'dsh 原生 /v1/messages 的形状'),
+    { name: 'chat:system', path: '/v1/chat/completions', note: 'OpenAI 格式，走桥接器转译', body: chatBase },
+    { name: 'chat:system+tools', path: '/v1/chat/completions', note: 'dsh 走 chat/completions 的形状', body: { ...chatBase, tools: [chatTool] } },
+  ];
+}
+
+/**
+ * probe-shape：用指定账号逐个发上面的变体，报告每个变体的状态码和上游错误。
+ * 默认经过正在运行的桥接器（用该账号自己的 bridge_secret），与 dsh 的实际路径一致，
+ * 不经过 sub2api，所以不会触发 sub2api 的限流/暂停。每个变体只发一句 "hi"。
+ */
+async function cmdProbeShape(cfg, args) {
+  const name = typeof args.flags.account === 'string' ? args.flags.account : 'main';
+  const acfg = name === 'main' ? cfg : loadHostedAccount(cfg, name).cfg;
+  if (acfg.backend !== 'relay') throw new Error('probe-shape 需要 backend=relay');
+  const model = typeof args.flags.model === 'string' ? args.flags.model : 'deepseek-flash';
+  const direct = Boolean(args.flags.direct);
+  const target = diagnosticTarget(acfg, direct);
+  const only = typeof args.flags.only === 'string' ? new Set(args.flags.only.split(',').map((s) => s.trim()).filter(Boolean)) : null;
+  const variants = probeShapeVariants(model).filter((v) => !only || only.has(v.name));
+  if (!variants.length) throw new Error('--only 没有匹配任何变体；可选：' + probeShapeVariants(model).map((v) => v.name).join(', '));
+  const gapMs = Number.isFinite(Number(args.flags['gap-ms'])) ? Math.max(0, Number(args.flags['gap-ms'])) : 1500;
+  if (!args.flags.json) log(`probe-shape 账号=${name} 模型=${model} 路径=${direct ? 'Mirasim 直连（不经桥接器清洗）' : '桥接器'}，共 ${variants.length} 个变体`);
+  const rows = [];
+  for (const [i, v] of variants.entries()) {
+    if (i && gapMs) await new Promise((r) => setTimeout(r, gapMs));
+    if (direct && v.path === '/v1/chat/completions') {
+      rows.push({ variant: v.name, path: v.path, status: null, ok: null, error: '直连模式跳过：chat/completions 转译只在桥接器里发生' });
+      continue;
+    }
+    let row;
+    try {
+      const r = await diagnosticRequest(target, v.path, v.body, { timeoutMs: acfg.diagnostics.timeout_sec * 1000 });
+      const ok = r.status === 200 && !/"type"\s*:\s*"error"|"error"\s*:\s*\{/.test(r.raw.slice(0, 4096));
+      row = { variant: v.name, path: v.path, status: r.status, ok, ms: r.elapsed_ms,
+        ...(ok ? {} : { error: upstreamErrorSummary(r.raw) || '(空响应)' }),
+        ...(r.headers?.['x-mirasim-bridge-fallback'] ? { fallback: r.headers['x-mirasim-bridge-fallback'] } : {}),
+        ...(r.headers?.['x-mirasim-error'] ? { x_mirasim_error: String(r.headers['x-mirasim-error']) } : {}) };
+    } catch (err) {
+      row = { variant: v.name, path: v.path, status: 0, ok: false, error: err.message };
+    }
+    if (v.note) row.note = v.note;
+    rows.push(row);
+    if (!args.flags.json) log(`${row.ok ? 'OK  ' : row.ok === null ? 'SKIP' : 'FAIL'} ${v.name.padEnd(20)} ${row.status === null ? '   ' : String(row.status).padEnd(3)} ${row.ok ? `${row.ms}ms` : row.error}${row.fallback ? ` [降级 ${row.fallback}]` : ''}${v.note ? `  — ${v.note}` : ''}`);
+  }
+  const failed = rows.filter((r) => r.ok === false).map((r) => r.variant);
+  const verdict = !failed.length ? '全部通过：这几个字段单独或组合都不会触发拒绝'
+    : rows.find((r) => r.variant === 'base')?.ok === false ? 'base 就失败：问题不在请求字段，而在账号/模型/凭证本身'
+      : `失败的变体：${failed.join(', ')}——对照上面哪一个字段加上后由 OK 变 FAIL`;
+  if (args.flags.json) process.stdout.write(JSON.stringify({ account: name, model, via: direct ? 'direct' : 'bridge', rows, verdict }, null, 2) + '\n');
+  else log(verdict);
+  if (failed.length) process.exitCode = 1;
+  return { rows, verdict };
 }
 
 function createShutdownHandler(cfg, ctx, { server, registration, stopHealth, exit = (code) => process.exit(code) }) {
@@ -5148,6 +5403,12 @@ mirasim-bridge ${VERSION}  —— Claude / GPT / DeepSeek / Kimi（Messages + GP
         幂等注册/更新账号，以 sync-upstream 收尾（不收尾会零流量）。
         需要桥接器正在 listen——sync-upstream 会打回来。
 
+  probe-shape [--account <名字>] [--model deepseek-flash] [--only a,b] [--direct] [--gap-ms 1500] [--json]
+        找出哪个请求字段让上游拒绝：在最小 "hi" 请求上逐个加 system / tools / max_tokens=128000 /
+        thinking+effort，以及 chat/completions 转译形状，报告每个变体的状态码和上游错误。
+        默认经过正在运行的桥接器（用该账号自己的密钥），不经过 sub2api，不会触发暂停；
+        每个变体只发一句 "hi"。--direct 绕过桥接器直连 Mirasim（与运行中的桥接器共用凭证文件，慎用）。
+
   pause / resume
         手动触发调度暂停 / 恢复组合动作（运维兜底）。
 
@@ -5215,6 +5476,8 @@ async function main() {
       return cmdTest(cfg, args);
     case 'models':
       return cmdModels(cfg, args);
+    case 'probe-shape':
+      return cmdProbeShape(cfg, args);
     case 'status': {
       const result = await diagnosticRequest(diagnosticTarget(cfg), '/__status');
       if (result.status !== 200) throw new Error(`桥接器状态 HTTP ${result.status}`);
@@ -5262,7 +5525,7 @@ module.exports = { recentLogs, latencySummary, bumpHistory, recordLatency, bridg
   targetCache, invalidateTarget, createBridgeServer, mergedHeaders, readStreamText,
   requestUpstream, ScheduleState, s2, cmdRegister, cmdDoctor, loadState, saveState,
    modelFamily, isModelAllowed, catalogRows, replaceCatalogRows, summarizeModelResponse, diagnosticTarget, diagnosticRequest,
-  getDiagnosticCatalog, checkDiagnosticModel, cmdModels, cmdTest, getRelay, relaySettingPath, probeUpstream, createShutdownHandler, syncAccountModels, refreshQuota, refreshSpaceCredit, refreshMembership, runWindowKeeper, sanitizeMessagesRequest,
+  getDiagnosticCatalog, checkDiagnosticModel, cmdModels, cmdTest, cmdProbeShape, probeShapeVariants, getRelay, relaySettingPath, probeUpstream, createShutdownHandler, syncAccountModels, refreshQuota, refreshSpaceCredit, refreshMembership, runWindowKeeper, sanitizeMessagesRequest,
   fetchRoster, classifyUpstreamFailure, summarizeRoster, rosterIds, modelInfo, bareModelId,
   getSpaceGateway, usesRelayApi, spaceSessionKey, rememberSpaceSession, validateSpaceConfig, SPACE_AGENT_BASELINE_TOKENS,
   effectiveConcurrency, effectiveInterval, upstreamConcurrency, validateLocalOnly,

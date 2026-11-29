@@ -73,7 +73,7 @@ test('direct relay lifecycle, control signing, sealed inference and bridge route
   const pem = signer.privateKey.export({ format: 'pem', type: 'pkcs8' });
   const state = { auth: { token: 'access-test', refreshToken: 'refresh-test', exp: Math.floor(Date.now() / 1000) + 7200 }, device: { privateKey: pem }, unrelated: { keep: 1 } };
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
-  let mint = 0, refresh = 0, seen, mintStatus = 200, errorStatus = 0, incomplete = false;
+  let mint = 0, refresh = 0, seen, mintStatus = 200, errorStatus = 0, errorBody = 'mock error', incomplete = false;
   const calls = [];
   const mock = http.createServer(async (req, res) => {
     try {
@@ -103,7 +103,7 @@ test('direct relay lifecycle, control signing, sealed inference and bridge route
         mint++; assert.equal(seen.body.deviceId, h['x-mirasim-device']);
         res.writeHead(mintStatus); return res.end(JSON.stringify({ ticket: 'ticket-test', expiresIn: 600 }));
       }
-      if (errorStatus) { res.writeHead(errorStatus); return res.end('mock error'); }
+      if (errorStatus) { res.writeHead(errorStatus); return res.end(errorBody); }
       if (route === '/v1/models') {
         assert.deepEqual(metadata, {}); assert.equal(req.headers['x-mirasim-enc'], undefined);
         return res.end(JSON.stringify({ data: [{ id: 'claude-test' }, { id: 'gpt-test' }, { id: 'deepseek-test' }, { id: 'kimi-test' }] }));
@@ -217,6 +217,41 @@ test('direct relay lifecycle, control signing, sealed inference and bridge route
       assert.equal(calls.filter((p) => p === '/v1/responses').length, before + 1);
       assert.equal(client.ticket, ''); assert.equal(client.ready, false);
       errorStatus = 0;
+    });
+    await t.test('inference 403 that refuses the request keeps the ticket (no self-lockout)', async () => {
+      client.ticketRetry = 0; client.forceRefresh = false; client.refreshRetry = 0;
+      const warm = await bridge.diagnosticRequest(target, '/v1/messages', { model: 'claude-test', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 16 });
+      assert.equal(warm.status, 200, warm.raw);
+      const minted = mint;
+      errorStatus = 403;
+      errorBody = JSON.stringify({ error: { type: 'permission_error', code: 'model_not_permitted', message: 'not allowed on this plan' } });
+      const r = await bridge.diagnosticRequest(target, '/v1/messages', { model: 'claude-test', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 16 });
+      assert.equal(r.status, 503, 'a 403 must never reach sub2api');
+      assert.match(r.raw, /refused this request \(403\): model_not_permitted/);
+      assert.equal(client.ticket, 'ticket-test');
+      assert.equal(client.ticketRetry, 0, 'no 30 s ticket cooldown');
+      errorStatus = 0;
+      const next = await bridge.diagnosticRequest(target, '/v1/messages', { model: 'claude-test', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 16 });
+      assert.equal(next.status, 200, next.raw);
+      assert.equal(mint, minted, 'the next request reuses the same ticket');
+    });
+    await t.test('inference 403 that names the ticket still invalidates it', async () => {
+      errorStatus = 403;
+      errorBody = JSON.stringify({ error: { code: 'invalid_ticket', message: 'device ticket expired' } });
+      const r = await bridge.diagnosticRequest(target, '/v1/messages', { model: 'claude-test', messages: [{ role: 'user', content: 'Hi' }], max_tokens: 16 });
+      assert.equal(r.status, 503);
+      assert.match(r.raw, /ticket invalidated/);
+      assert.equal(client.ticket, ''); assert.equal(client.ready, false);
+      errorStatus = 0; errorBody = 'mock error'; client.ticketRetry = 0;
+    });
+    await t.test('control-route 403 invalidates the ticket in the client', async () => {
+      const warm = await client.request({ path: '/v1/models' }); await readText(warm);
+      assert.equal(client.ticket, 'ticket-test');
+      errorStatus = 403;
+      const res = await client.request({ path: '/v1/models' }); await readText(res);
+      assert.equal(res.statusCode, 403);
+      assert.equal(client.ticket, '');
+      errorStatus = 0; client.ticketRetry = 0;
     });
     await t.test('status redacts credentials and encrypted headers', async () => {
       const r = await bridge.diagnosticRequest(target, '/__status');

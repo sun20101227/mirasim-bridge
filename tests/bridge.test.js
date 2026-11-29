@@ -24,6 +24,13 @@ test('configuration, isolation and redaction', () => {
   cfg.forward.max_concurrency = 2;
   cfg.constraints.model_filter = '(';
   assert.throws(() => b.validateConfig(cfg));
+  cfg.constraints.model_filter = '';
+  cfg.constraints.translation_fallbacks = [];
+  b.validateConfig(cfg);
+  cfg.constraints.translation_fallbacks = ['max-tokens-4096'];
+  assert.throws(() => b.validateConfig(cfg), /translation_fallbacks/);
+  cfg.constraints.translation_fallbacks = 'adaptive-thinking';
+  assert.throws(() => b.validateConfig(cfg), /translation_fallbacks/);
   b.targetCache.at = Date.now();
   b.targetCache.value = { keeperPid: null, is_keepalive: false };
   assert.equal(b.resolveTarget(config(), { strict: true, preferPid: null }), null);
