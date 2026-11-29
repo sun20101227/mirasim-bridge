@@ -1,5 +1,10 @@
 # 变更记录
 
+## 0.9.11 — 2026-11-29（修复 `dsh` / OpenAI 端点调用 DeepSeek 等模型报上游 404）
+- **新增 `lib/openai-messages.js` 协议转换层**（对齐 `cpa-plugin-mirasim` 的 `selectWireFormat`）：Mirasim 上游仅在 `/v1/messages` 上路由 `deepseek-*`、`claude-*`、`glm-*`、`kimi-*`。当桥接器在 `/v1/chat/completions` 或 `/v1/responses` 收到这些系列模型时，自动翻译请求到 Mirasim 的 `/v1/messages`（复用完整清洗、采样剥离、CC 注入与 `x-mirasim-agent` 标记），并将流式 SSE / 非流式 JSON 响应（含正文、`reasoning_content`、`tool_calls`/`function_call`、`finish_reason` 与 `usage`）完整转回 OpenAI 格式。
+- `gpt-*` 模型保持原生 `/v1/responses` 与 `/v1/chat/completions` 零改动透传。
+- 将 `lib/openai-messages.js` 纳入 `.dockerignore`、`install.sh`、`package.ps1`，并在 `tests/mirasim-adapters.test.js` 补齐流式/非流式 + 思维链 + 工具调用端到端回归测试。
+
 ## 0.9.10 — 2026-11-28（放开 `/v1/responses` 非 GPT 模型本地拦截）
 - 移除 `lib/responses.js` 中 `/v1/responses` 与 `/v1/responses/compact` 对 `gpt-` 前缀的本地硬拦截，允许 `deepseek-flash` 等非 GPT 模型按本地允许策略直接转发至上游。
 - `gpt_default_effort` 仅对 `gpt-*` 模型生效，不再误注入到非 GPT 模型的 Responses 请求中。

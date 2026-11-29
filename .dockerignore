@@ -8,6 +8,7 @@
 lib/**
 !lib/relay.js
 !lib/responses.js
+!lib/openai-messages.js
 !lib/login.js
 !lib/quota.js
 !lib/membership.js

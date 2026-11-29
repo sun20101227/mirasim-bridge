@@ -1,6 +1,8 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.10**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.11**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+
+**0.9.11**：新增 OpenAI ↔ Mirasim Messages 协议适配层（`lib/openai-messages.js`）——对 Mirasim 上游只走 `/v1/messages` 的系列（`deepseek-*`、`claude-*`、`glm-*`、`kimi-*`），收到 `POST /v1/chat/completions` 或 `POST /v1/responses` 时自动翻译为 `/v1/messages`（带 `x-mirasim-agent: dsh` 等正确标识）并将流式 SSE / 非流式 JSON（含思维链 `reasoning_content`、工具调用 `tool_calls`/`function_call` 与 `usage`）转回 OpenAI 格式，彻底修复 `dsh` / sub2api OpenAI 账号调用 `deepseek-flash` 报上游 `404 model_unavailable` 的问题；`gpt-*` 保持原生直传。
 
 **0.9.10**：移除 `/v1/responses` 与 `/v1/responses/compact` 对 `gpt-` 模型前缀的本地硬拦截，允许 `deepseek-flash` 等非 GPT 模型透传至上游，同时限制 `gpt_default_effort` 仅作用于 `gpt-*` 模型。
 

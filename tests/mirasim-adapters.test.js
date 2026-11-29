@@ -175,6 +175,121 @@ test('bridge route gate lets POST /v1/chat/completions through to the relay', as
   assert.equal(refused, 400);
 });
 
+test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-only models to /v1/messages (stream + json + tools)', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-openai-msg-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const file = path.join(tmp, 'setting.json');
+  fs.writeFileSync(file, JSON.stringify({
+    type: 'mirasim', access_token: 'access-test', refresh_token: 'refresh-test',
+    device_private_key: crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }),
+    expired: new Date(Date.now() + 3600000).toISOString(),
+  }), { mode: 0o600 });
+
+  const hits = [];
+  const mock = http.createServer(async (req, res) => {
+    const raw = await readText(req);
+    if (req.url === '/v1/device/session') return res.end('{"ticket":"ticket-test","expiresIn":600}');
+    const body = raw ? JSON.parse(raw) : null;
+    hits.push({ url: req.url, headers: req.headers, body });
+    if (req.url === '/v1/messages' && body?.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const ev = (type, obj) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`);
+      ev('message_start', { message: { id: 'msg_ds1', model: 'deepseek-flash', usage: { input_tokens: 12, cache_read_input_tokens: 4 } } });
+      ev('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '' } });
+      ev('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } });
+      ev('content_block_stop', { index: 0 });
+      ev('content_block_start', { index: 1, content_block: { type: 'text', text: '' } });
+      ev('content_block_delta', { index: 1, delta: { type: 'text_delta', text: 'OK' } });
+      ev('content_block_stop', { index: 1 });
+      ev('content_block_start', { index: 2, content_block: { type: 'tool_use', id: 'toolu_1', name: 'bash', input: {} } });
+      ev('content_block_delta', { index: 2, delta: { type: 'input_json_delta', partial_json: '{"cmd":"ls"}' } });
+      ev('content_block_stop', { index: 2 });
+      ev('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } });
+      ev('message_stop', {});
+      return res.end();
+    }
+    if (req.url === '/v1/messages') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        id: 'msg_ds2', model: 'deepseek-flash', stop_reason: 'end_turn',
+        content: [{ type: 'thinking', thinking: 'plan' }, { type: 'text', text: 'hello from ds' }],
+        usage: { input_tokens: 10, output_tokens: 5 },
+      }));
+    }
+    res.writeHead(404); res.end('{"error":{"code":"model_unavailable"}}');
+  });
+  const origin = `http://127.0.0.1:${await listen(mock)}`;
+  t.after(() => close(mock));
+
+  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(tmp, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: origin, auth_url: origin, setting_json: 'setting.json' };
+  cfg.constraints.disabled_models = [];
+  cfg.quota.enabled = false; cfg.membership.enabled = false; cfg.keepalive.enabled = false;
+  const ctx = bridge.newAccountCtx('main');
+  const server = bridge.createBridgeServer(cfg, ctx, 'secret', 4);
+  const port = await listen(server);
+  t.after(async () => { await close(server); await ctx.usageStore?.queue; });
+
+  const post = async (p, obj) => {
+    const res = await new Promise((resolve, reject) => {
+      const data = JSON.stringify(obj);
+      const req = http.request({ host: '127.0.0.1', port, path: p, method: 'POST',
+        headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
+        (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
+      req.on('error', reject); req.end(data);
+    });
+    for (let i = 0; ctx.inflight && i < 200; i++) await new Promise((r) => setTimeout(r, 5));
+    return res;
+  };
+
+  // 1. Streaming /v1/chat/completions (dsh path) -> /v1/messages -> OpenAI chat.completion.chunk SSE
+  const chatStream = await post('/v1/chat/completions', {
+    model: 'deepseek-flash', stream: true,
+    messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'bash', description: 'run', parameters: { type: 'object' } } }],
+  });
+  assert.equal(chatStream.status, 200, chatStream.body);
+  assert.equal(hits[0].url, '/v1/messages', 'DeepSeek chat/completions must route to Mirasim /v1/messages');
+  assert.equal(hits[0].body.system[0].text, 'be brief');
+  assert.equal(hits[0].body.tools[0].name, 'bash');
+  assert.match(chatStream.body, /"reasoning_content":"hmm"/);
+  assert.match(chatStream.body, /"content":"OK"/);
+  assert.match(chatStream.body, /"name":"bash"/);
+  assert.match(chatStream.body, /"finish_reason":"tool_calls"/);
+  assert.match(chatStream.body, /data: \[DONE\]/);
+
+  // 2. Non-streaming /v1/chat/completions -> /v1/messages -> OpenAI chat.completion JSON
+  const chatJson = await post('/v1/chat/completions', {
+    model: 'deepseek-flash', stream: false,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(chatJson.status, 200, chatJson.body);
+  const chatParsed = JSON.parse(chatJson.body);
+  assert.equal(chatParsed.object, 'chat.completion');
+  assert.equal(chatParsed.choices[0].message.content, 'hello from ds');
+  assert.equal(chatParsed.choices[0].message.reasoning_content, 'plan');
+  assert.equal(chatParsed.usage.total_tokens, 15);
+
+  // 3. Streaming /v1/responses (sub2api OpenAI Responses path) -> /v1/messages -> OpenAI Responses SSE
+  const respStream = await post('/v1/responses', {
+    model: 'deepseek-flash', stream: true, instructions: 'sys', input: 'hi',
+  });
+  assert.equal(respStream.status, 200, respStream.body);
+  assert.equal(hits[2].url, '/v1/messages', 'DeepSeek /v1/responses must route to Mirasim /v1/messages');
+  assert.match(respStream.body, /event: response\.output_text\.delta/);
+  assert.match(respStream.body, /event: response\.completed/);
+
+  // 4. Non-streaming /v1/responses -> /v1/messages -> OpenAI response JSON
+  const respJson = await post('/v1/responses', {
+    model: 'deepseek-flash', stream: false, input: 'hi',
+  });
+  assert.equal(respJson.status, 200, respJson.body);
+  const respParsed = JSON.parse(respJson.body);
+  assert.equal(respParsed.object, 'response');
+  assert.equal(respParsed.output[0].content[0].text, 'hello from ds');
+});
+
 // ---------------------------------------------------------------------------
 // Roster parsing
 // ---------------------------------------------------------------------------

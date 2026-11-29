@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$IncludePrivateDeployment,
     [switch]$IncludeSessionBackend,
     [string]$ServerCjs = "$env:LOCALAPPDATA\Programs\@mirasimdesktop\resources\server.cjs",
@@ -17,7 +17,7 @@ $sourceFiles = @(
     'mirasim-bridge.js', 'config.example.json', 'install.sh',
     'mirasim-bridge.service', 'README.md', 'DEPLOY.md', 'CHANGELOG.md', 'MULTI-MODEL.md',
     'DESIGN.md', 'DESIGN.v3.md', '.gitignore', '.gitattributes', 'package.ps1', 'tests/bridge.test.js',
-    'lib/relay.js', 'lib/responses.js', 'tests/relay.test.js', 'RELAY.md',
+    'lib/relay.js', 'lib/responses.js', 'lib/openai-messages.js', 'tests/relay.test.js', 'RELAY.md',
     'THIRD-PARTY-NOTICES.md', 'licenses/cpa-plugin-mirasim.txt', 'licenses/CLIProxyAPI.txt', 'scripts/export-credential.js',
     'scripts/deployment.js', 'tests/resilience.test.js', 'tests/deployment.test.js', 'AUDIT.md',
     'Dockerfile', '.dockerignore', 'compose.yaml', 'compose.host.yaml', '.env.example', 'DOCKER.md',

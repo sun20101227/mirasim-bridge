@@ -23,6 +23,11 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 
 const { RelayClient, loadCredential, validateEndpoint, request: httpRequest } = require('./lib/relay');
 const { normalizeResponses, aggregateResponses } = require('./lib/responses');
+const {
+  needsMessagesWire, chatCompletionsToMessages, responsesToMessages,
+  messagesJsonToChatCompletion, messagesJsonToResponse,
+  pipeMessagesToChatCompletions, pipeMessagesToResponses,
+} = require('./lib/openai-messages');
 const { summarizeLimits, quotaNote, mergeQuotaNote } = require('./lib/quota');
 const { summarizeMembership } = require('./lib/membership');
 const { summarizeRoster, rosterIds, modelInfo } = require('./lib/roster');
@@ -32,7 +37,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.10';
+const VERSION = '0.9.11';
 const IS_WIN = process.platform === 'win32';
 
 /**
@@ -2978,11 +2983,11 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   if (pathname === '/backend-api/codex/responses' || pathname === '/backend-api/codex/responses/compact') {
     upstreamPath = req.url.replace('/backend-api/codex/', '/v1/');
   }
-  const wirePath = upstreamPath.split('?')[0].replace(/\/+$/, '');
+  let wirePath = upstreamPath.split('?')[0].replace(/\/+$/, '');
   const isResponses = wirePath === '/v1/responses' || wirePath === '/v1/responses/compact';
-  // OpenAI-schema route. The relay serves it natively (probed 2026-10-24), so this is
-  // strict pass-through: the caller's body is forwarded byte-for-byte and the reply is
-  // streamed back verbatim. No Messages/Responses translation happens here.
+  // OpenAI-schema route. For GPT models the relay serves /v1/chat/completions natively;
+  // for Messages-only families (claude-*, deepseek-*, glm-*, kimi-*), we translate to
+  // Mirasim's native /v1/messages wire and translate the response back.
   const isChatCompletions = wirePath === '/v1/chat/completions';
   let spaceRoute = null;   // set below when this is a /v2 space-credit read
   if (target.relay) {
@@ -3013,7 +3018,39 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   cleanBody = null;          // 清洗后的请求对象；自愈重试时还要再改
   let hadSampling = false;
   let responsesStream = true;
-  if (req.method === 'POST' && isResponses) {
+  let translatedFrom = null;
+  let translatedStream = false;
+  let translatedIncludeUsage = true;
+
+  if (req.method === 'POST' && target.relay && (isChatCompletions || (isResponses && !wirePath.endsWith('/compact')))) {
+    let original = null;
+    try { original = JSON.parse(body.toString('utf8')); } catch { /* handled below */ }
+    if (isPlainObject(original) && needsMessagesWire(original.model)) {
+      try {
+        const translated = isChatCompletions ? chatCompletionsToMessages(original) : responsesToMessages(original);
+        if (!hasCC(translated.body.system) && needsCCIdentity(translated.body.model, cfg)) ctx.counters.injected++;
+        const { body: cleaned, notes, error } = sanitizeMessagesRequest(translated.body, cfg, { roster: ctx.roster || null });
+        if (error) {
+          countErr();
+          return fail400(res, error);
+        }
+        for (const n of notes) ctx.counters.sanitized[n] = (ctx.counters.sanitized[n] || 0) + 1;
+        translatedFrom = isChatCompletions ? 'chat_completions' : 'responses';
+        translatedStream = translated.downstreamStream;
+        translatedIncludeUsage = translated.includeUsage !== false;
+        wirePath = '/v1/messages';
+        upstreamPath = '/v1/messages';
+        cleanBody = cleaned;
+        hadSampling = hasSampling(cleaned);
+        outBody = Buffer.from(JSON.stringify(cleaned));
+      } catch (err) {
+        countErr();
+        return fail400(res, { message: err.message });
+      }
+    }
+  }
+
+  if (req.method === 'POST' && !translatedFrom && isResponses) {
     try {
       const original = JSON.parse(body.toString('utf8'));
       const isGptModel = typeof original?.model === 'string' && original.model.startsWith('gpt-');
@@ -3032,7 +3069,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     try { parsed = JSON.parse(body.toString('utf8')); } catch { /* handled below */ }
     if (!isPlainObject(parsed) || !isModelAllowed(parsed.model, cfg)) return fail400(res, { message: 'count_tokens 需要允许的 model 和 JSON 对象' });
   }
-  if (req.method === 'POST' && wirePath === '/v1/messages') {
+  if (req.method === 'POST' && !translatedFrom && wirePath === '/v1/messages') {
     let parsed = null;
     try { parsed = JSON.parse(body.toString('utf8')); } catch { /* 下面统一返回本地 400 */ }
     if (!isPlainObject(parsed)) return fail400(res, { message: '请求体必须是 JSON 对象' });
@@ -3073,7 +3110,12 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     headers.host = `127.0.0.1:${target.port}`;
     headers.authorization = 'Bearer ' + target.token;
   }
-  if (isResponses) headers.accept = wirePath.endsWith('/compact') ? 'application/json' : 'text/event-stream';
+  if (translatedFrom) {
+    headers['anthropic-version'] = '2023-06-01';
+    headers.accept = translatedStream ? 'text/event-stream' : 'application/json';
+  } else if (isResponses) {
+    headers.accept = wirePath.endsWith('/compact') ? 'application/json' : 'text/event-stream';
+  }
   headers['accept-encoding'] = 'identity';
 
   const sendOnce = (bodyBuf) => {
@@ -3273,7 +3315,72 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   // --- /v2 space credit：按节点返回额度，只读 ---
   // 归一化后返回，不把上游原始字段名泄漏给调用方，也不隐藏我们读不懂的部分：
   // unknown 字段直接丢弃，绝不编造数值。
-  if (status === 200 && wirePath === '/v1/responses' && !responsesStream) {
+  if (status === 200 && translatedFrom) {
+    const requestId = crypto.randomBytes(8).toString('hex');
+    const isSse = /text\/event-stream/i.test(upRes.headers['content-type'] || '');
+    if (isSse) {
+      const eventHeaders = {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        'x-accel-buffering': 'no',
+      };
+      const record = (code, details) => {
+        ctx.lastStreamError = { code, request_id: requestId, model: String(cleanBody?.model || '').slice(0, 160), protocol: translatedFrom, at: new Date().toISOString(),
+          ...(details ? { upstream_code: details.code, param: details.param } : {}) };
+        warn('stream_failure ' + JSON.stringify(ctx.lastStreamError));
+      };
+      try {
+        if (upRes.headers['content-encoding'] && upRes.headers['content-encoding'] !== 'identity') throw Object.assign(Error('unexpected encoding'), { code: 'upstream_stream_encoding' });
+        const pipeFn = translatedFrom === 'chat_completions' ? pipeMessagesToChatCompletions : pipeMessagesToResponses;
+        const ok = await pipeFn(upRes, res, {
+          model: cleanBody?.model || '',
+          includeUsage: translatedIncludeUsage,
+          begin: () => res.writeHead(200, eventHeaders),
+          firstEventTimeoutMs: cfg.forward.upstream_headers_timeout_ms,
+          onServed: (served) => noteServedModel(ctx, cfg, cleanBody?.model, served),
+          onEvent: observeUsage,
+        });
+        if (ok) countOk();
+        else { countErr(); record('upstream_stream_error'); }
+      } catch (err) {
+        countErr();
+        if (!res.destroyed) {
+          const code = /^upstream_stream_[a-z_]+$/.test(err.code || '') ? err.code : 'upstream_stream_interrupted';
+          record(code, err.upstream);
+          if (!res.headersSent) {
+            if (err.status === 400 && err.upstream) fail400(res, err.upstream);
+            else fail503(res, code);
+          } else if (translatedFrom === 'chat_completions') {
+            res.end('data: [DONE]\n\n');
+          } else {
+            endWithStreamError(res, 'responses', code, err.upstream);
+          }
+        }
+      } finally { upRes.destroy(); }
+      return;
+    }
+    const raw = await readStreamText(upRes);
+    let msg;
+    try { msg = JSON.parse(raw); }
+    catch {
+      countErr();
+      return fail503(res, 'invalid upstream messages response');
+    }
+    try { usage?.json(msg); } catch {}
+    if (noteServedModel(ctx, cfg, cleanBody?.model, msg?.model)) {
+      countErr();
+      return fail503(res, 'upstream_stream_model_fallback');
+    }
+    const converted = translatedFrom === 'chat_completions'
+      ? messagesJsonToChatCompletion(msg, cleanBody?.model || '')
+      : messagesJsonToResponse(msg, cleanBody?.model || '');
+    const out = Buffer.from(JSON.stringify(converted), 'utf8');
+    countOk();
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': out.length });
+    return res.end(out);
+  }
+
+  if (status === 200 && !translatedFrom && wirePath === '/v1/responses' && !responsesStream) {
     const raw = await readStreamText(upRes);
     // Observe the upstream frames even when aggregation fails or the model is refused.
     if (raw.trimStart().startsWith('{')) { try { usage?.json(JSON.parse(raw)); } catch {} }
