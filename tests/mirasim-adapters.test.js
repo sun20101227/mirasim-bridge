@@ -191,6 +191,10 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
     if (req.url === '/v1/device/session') return res.end('{"ticket":"ticket-test","expiresIn":600}');
     const body = raw ? JSON.parse(raw) : null;
     hits.push({ url: req.url, headers: req.headers, body });
+    if (body?.max_tokens > 8192) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end('{"error":{"code":"model_unavailable"}}');
+    }
     if (req.url === '/v1/messages' && body?.stream) {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const ev = (type, obj) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`);
@@ -237,7 +241,7 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
       const req = http.request({ host: '127.0.0.1', port, path: p, method: 'POST',
         headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data),
           'user-agent': 'dsh-cli/1.0', 'openai-beta': 'responses=v1', 'anthropic-beta': 'context-1m-2025-08-07' } },
-        (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
+        (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body })); });
       req.on('error', reject); req.end(data);
     });
     for (let i = 0; ctx.inflight && i < 200; i++) await new Promise((r) => setTimeout(r, 5));
@@ -295,9 +299,61 @@ test('OpenAI /v1/chat/completions and /v1/responses translate DeepSeek/Messages-
   const respParsed = JSON.parse(respJson.body);
   assert.equal(respParsed.object, 'response');
   assert.equal(respParsed.output[0].content[0].text, 'hello from ds');
+  const unsupported = await post('/v1/responses', {
+    model: 'deepseek-flash', input: 'continue', previous_response_id: 'resp_previous',
+  });
+  assert.equal(unsupported.status, 400);
+  assert.equal(JSON.parse(unsupported.body).error.param, 'previous_response_id');
+  assert.equal(hits.length, 4, 'unsupported request must not consume an upstream turn');
+
+  const dsh = await post('/v1/chat/completions', {
+    model: 'deepseek-flash', stream: true, max_completion_tokens: 128000, reasoning_effort: 'high',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object' } } }],
+  });
+  assert.equal(dsh.status, 200, dsh.body);
+  assert.equal(dsh.headers['x-mirasim-bridge-fallback'], 'adaptive-thinking, max-tokens-8192');
+  assert.match(dsh.body, /data: \[DONE\]/);
+  assert.deepEqual(hits.slice(4).map(hit => hit.body.max_tokens), [128000, 128000, 8192]);
+  assert.equal(hits.at(-1).body.output_config.effort, 'high');
+  assert.equal(hits.at(-1).body.tools[0].name, 'bash');
+
 });
 
-test('translated /v1/chat/completions auto-heals upstream 404 model_unavailable caused by effort or high max_tokens', async (t) => {
+test('translated streams preserve split UTF-8 and reject EOF before message_stop', async () => {
+  const { Readable, Writable } = require('node:stream');
+  const { pipeMessagesToChatCompletions, pipeMessagesToResponses } = require('../lib/openai-messages');
+  const frame = (type, payload = {}) => Buffer.from('data: ' + JSON.stringify({ type, ...payload }) + '\n\n');
+  const start = frame('message_start', { message: { id: 'msg_test', model: 'deepseek-flash' } });
+  const block = frame('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+  const delta = frame('content_block_delta', { index: 0, delta: { type: 'text_delta', text: '中文' } });
+  const split = delta.indexOf(Buffer.from('中文')) + 1;
+  const chunks = [start, block, delta.subarray(0, split), delta.subarray(split),
+    frame('content_block_stop', { index: 0 }),
+    frame('message_delta', { delta: { stop_reason: 'end_turn' } })];
+  let output = '';
+  const sink = () => new Writable({
+    highWaterMark: 1,
+    write(chunk, encoding, callback) { output += chunk.toString(); setImmediate(callback); },
+  });
+  for (const pipe of [pipeMessagesToChatCompletions, pipeMessagesToResponses]) {
+    output = '';
+    const downstream = sink();
+    await assert.rejects(pipe(Readable.from(chunks), downstream), { code: 'upstream_stream_truncated' });
+    assert.match(output, /中文/);
+    assert.doesNotMatch(output, /\[DONE\]|response\.completed|"finish_reason":"stop"/);
+    downstream.destroy();
+
+    output = '';
+    const complete = sink();
+    await pipe(Readable.from([...chunks, frame('message_stop')]), complete);
+    const { finished } = require('node:stream/promises');
+    await finished(complete);
+    assert.match(output, /\[DONE\]|response\.completed/);
+  }
+});
+
+test('translated /v1/responses lowers max_tokens before dropping DeepSeek reasoning on model_unavailable', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-404-heal-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const attempts = [];
@@ -311,8 +367,9 @@ test('translated /v1/chat/completions auto-heals upstream 404 model_unavailable 
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       attempts.push(body);
-      // Reject output_config or max_tokens > 8192 with Mirasim's exact 404 model_unavailable.
-      if (body.output_config || body.thinking || body.max_tokens > 8192) {
+      // Accept a smaller budget only with the requested adaptive reasoning intact.
+      if (req.url !== '/v1/messages' || body.max_tokens > 8192 ||
+          body.thinking?.type !== 'adaptive' || body.output_config?.effort !== 'high') {
         res.writeHead(404, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ error: { code: 'model_unavailable', message: '该模型当前不可用', type: 'invalid_request_error' } }));
       }
@@ -340,23 +397,24 @@ test('translated /v1/chat/completions auto-heals upstream 404 model_unavailable 
   });
 
   const data = JSON.stringify({
-    model: 'deepseek-flash', stream: false, max_completion_tokens: 128000, reasoning_effort: 'high',
-    messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'hi' }],
-    tools: [{ type: 'function', function: { name: 'bash', parameters: { type: 'object' } } }],
+    model: 'deepseek-flash', stream: false, max_output_tokens: 128000, reasoning: { effort: 'high' },
+    instructions: 'sys', input: 'hi',
+    tools: [{ type: 'function', name: 'bash', parameters: { type: 'object' } }],
   });
   const res = await new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: '/v1/chat/completions', method: 'POST',
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/responses', method: 'POST',
       headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
-      (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
+      (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, headers: r.headers, body })); });
     req.on('error', reject); req.end(data);
   });
   assert.equal(res.status, 200, res.body);
-  assert.equal(JSON.parse(res.body).choices[0].message.content, 'healed ok');
-  assert.equal(attempts.length, 4, 'initial + thinking.adaptive + strip effort + clamp max_tokens=8192');
+  assert.equal(JSON.parse(res.body).output[0].content[0].text, 'healed ok');
+  assert.equal(res.headers['x-mirasim-bridge-fallback'], 'adaptive-thinking, max-tokens-8192');
+  assert.equal(attempts.length, 3);
   assert.equal(attempts[1].thinking?.type, 'adaptive');
-  assert.equal(attempts[2].output_config, undefined);
-  assert.equal(attempts[3].max_tokens, 8192);
-  assert.equal(attempts[3].tools[0].name, 'bash', 'tools preserved across fallback');
+  assert.equal(attempts[2].max_tokens, 8192);
+  assert.equal(attempts[2].output_config.effort, 'high');
+  assert.equal(attempts[2].tools[0].name, 'bash', 'tools preserved across fallback');
 });
 
 // ---------------------------------------------------------------------------

@@ -3053,7 +3053,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       } catch (err) {
         countErr();
         warn(`${acctTag} 协议转换拒绝 400 ${pathname} model=${original.model}：${err.message}`);
-        return fail400(res, { message: err.message });
+        return fail400(res, { message: err.message, code: err.code, param: err.param });
       }
     }
   }
@@ -3181,31 +3181,35 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     }
   }
   let prefetchedErrorText = null;
+  const translationFallbacks = [];
   if (upRes.statusCode === 404 && translatedFrom && cleanBody) {
     let errText = await readStreamText(upRes);
-    const tryFallback = async (label, mutate) => {
+    const tryFallback = async (step, label, mutate) => {
       if (upRes.statusCode !== 404 || !/model_unavailable/i.test(errText)) return;
       if (!mutate()) return;
+      translationFallbacks.push(step);
       warn(`${acctTag} 上游 404 model_unavailable（${label}），自动降级重试 model=${cleanBody.model}`);
       upRes = await sendOnce(Buffer.from(JSON.stringify(cleanBody)));
       if (upRes.statusCode === 404) errText = await readStreamText(upRes);
       else errText = null;
     };
     try {
-      await tryFallback('补齐 thinking.type=adaptive', () => {
+      await tryFallback('adaptive-thinking', '补齐 thinking.type=adaptive', () => {
         if (!cleanBody.output_config || cleanBody.thinking || cleanBody.output_config.effort === 'off') return false;
         cleanBody.thinking = { type: 'adaptive' };
         return true;
       });
-      await tryFallback('移除 output_config/thinking', () => {
+      // Try the smaller budget while reasoning is still present. Removing it
+      // first skips requests that require both adaptive thinking and the cap.
+      await tryFallback('max-tokens-8192', '降级 max_tokens=8192', () => {
+        if (!(cleanBody.max_tokens > 8192)) return false;
+        cleanBody.max_tokens = 8192;
+        return true;
+      });
+      await tryFallback('remove-reasoning', '移除 output_config/thinking', () => {
         if (!cleanBody.output_config && !cleanBody.thinking) return false;
         delete cleanBody.output_config;
         delete cleanBody.thinking;
-        return true;
-      });
-      await tryFallback('降级 max_tokens=8192', () => {
-        if (!(cleanBody.max_tokens > 8192)) return false;
-        cleanBody.max_tokens = 8192;
         return true;
       });
     } catch (err) {
@@ -3393,6 +3397,9 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
   // 归一化后返回，不把上游原始字段名泄漏给调用方，也不隐藏我们读不懂的部分：
   // unknown 字段直接丢弃，绝不编造数值。
   if (status === 200 && translatedFrom) {
+    const fallbackHeaders = translationFallbacks.length
+      ? { 'x-mirasim-bridge-fallback': translationFallbacks.join(', ') }
+      : {};
     const requestId = crypto.randomBytes(8).toString('hex');
     const isSse = /text\/event-stream/i.test(upRes.headers['content-type'] || '');
     if (isSse) {
@@ -3400,6 +3407,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         'x-accel-buffering': 'no',
+        ...fallbackHeaders,
       };
       const record = (code, details) => {
         ctx.lastStreamError = { code, request_id: requestId, model: String(cleanBody?.model || '').slice(0, 160), protocol: translatedFrom, at: new Date().toISOString(),
@@ -3428,7 +3436,8 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
             if (err.status === 400 && err.upstream) fail400(res, err.upstream);
             else fail503(res, code);
           } else if (translatedFrom === 'chat_completions') {
-            res.end('data: [DONE]\n\n');
+            const error = err.upstream || { type: 'api_error', code, message: 'mirasim-bridge: ' + code };
+            res.end('data: ' + JSON.stringify({ error }) + '\n\n');
           } else {
             endWithStreamError(res, 'responses', code, err.upstream);
           }
@@ -3453,7 +3462,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
       : messagesJsonToResponse(msg, cleanBody?.model || '');
     const out = Buffer.from(JSON.stringify(converted), 'utf8');
     countOk();
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': out.length });
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': out.length, ...fallbackHeaders });
     return res.end(out);
   }
 

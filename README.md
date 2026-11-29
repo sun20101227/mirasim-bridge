@@ -2,7 +2,7 @@
 
 把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.9.14**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
 
-**0.9.14**：针对 OpenAI → Mirasim `/v1/messages` 转译请求遇到上游 `404 model_unavailable`（如 `deepseek-harness` 带 `output_config`/`max_tokens=128000` 触发上游路由拒收而 `"hi"` 可正常 200），增加三级自动降级重试（依次尝试补齐 `thinking.type=adaptive` → 移除 `output_config/thinking` → 降级 `max_tokens=8192`），命中即直接返回 200 并记录命中的降级步，避免上游 404 触发 sub2api 30 分钟冷却。
+**0.9.14**：针对 OpenAI → Mirasim `/v1/messages` 转译请求遇到上游 `404 model_unavailable`（如 `deepseek-harness` 带 `output_config`/`max_tokens=128000` 触发上游路由拒收而 `"hi"` 可正常 200），增加三级自动降级重试（依次尝试补齐 `thinking.type=adaptive` → 降级 `max_tokens=8192` → 移除 `output_config/thinking`），命中即直接返回 200 并记录命中的降级步，避免上游 404 触发 sub2api 30 分钟冷却。
 
 **0.9.13**：修复 OpenAI → Mirasim `/v1/messages` 协议转译请求携带客户端 OpenAI/dsh 请求头的问题（转译路径改发干净的 Anthropic Messages 标准头，不透传 `user-agent`/`openai-*`/`anthropic-beta` 等）；按 Mirasim 模型族规范 `reasoning_effort` 映射（`deepseek-*` 映射至 `off`/`low`/`high`/`max`，避免发出不兼容的 `medium`）；修复转发告警日志里账号名恒显示 `[main]` 的 typo（改为真实 `ctx.key`），并在上游 4xx 告警中附带不含提示词的请求结构摘要（keys/stream/max_tokens/tools/effort/ua）以便一键定位上游拒绝字段。
 
@@ -92,9 +92,9 @@ session 后端：调用方/sub2api → bridge:8787 → Mirasim 本地会话端�
 
 调用方使用 `x-api-key: <bridge_secret>` 或 `Authorization: Bearer <bridge_secret>`。这同样适用于 `/__live`、`/__health`、`/__status`。随机路径前缀与会话 token 都是敏感信息，发现/观测输出仅保留路径指纹。
 
-兼容处理会改变请求：`/v1/messages` 只对 Claude 注入 relay 强制要求的 Claude Code system 文本，并清理上游明确拒绝的字段。模型目录默认不按系列或 fable 隐藏；上游目录中的新系列会自动出现并同步到 sub2。已知暂时无容量的 DeepSeek 型号默认标为不可调度，但仍会显示在网页目录中，可在确认恢复后启用。模型名和响应模型字段原样保留；客户端 system 文本保留，但请求侧的兼容清理意味着不能承诺字节级请求相同。
+relay 后端支持 `/v1/messages`、`/v1/responses`、`/v1/responses/compact` 和 `/v1/chat/completions`。Claude、DeepSeek、GLM、Kimi 的 Chat Completions 和 Responses 请求会转译为 Messages，支持流式与非流式返回。转译路径需要客户端发送完整上下文。`previous_response_id`、`conversation` 和结构化输出要求会收到 400。Claude 的 Messages 请求会补充上游需要的 Claude Code system 文本。
 
-**Messages 接口保留四个系列；relay 后端另提供 GPT 原生 `/v1/responses` 与 `/v1/responses/compact`。** 未实现 `/v1/chat/completions` 或不同协议间的转换。Responses 不注入 CC system，支持 SSE 和非流式 response JSON。参见 [MULTI-MODEL.md](MULTI-MODEL.md)。
+转译请求遇到上游 `404 model_unavailable` 时，会依次尝试补齐 adaptive thinking、将输出预算降到 8192、移除推理配置，并跳过不适用的步骤。桥接器在成功响应的 `X-Mirasim-Bridge-Fallback` 响应头列出应用的步骤。dsh 报告可用账号均被限流时，可在 sub2api 运维中检查该模型最近一次上游失败。上游 404 也可能触发账号对单个模型的冷却。
 
 独立 OAuth 登录生成各自的设备密钥，签名沿用参考协议；限流与退避用于控制负载。已有账号导出的设备密钥保持原值。
 
@@ -130,7 +130,7 @@ node mirasim-bridge.js serve
 | `sub2api.manage_existing_groups` | 默认 false，保留后台修改的既有账号分组；新账号仍使用 group_ids |
 | `sub2api.concurrency` / `forward.max_concurrency` | 均默认 2。注册到 sub2api 时用两者与 `local_only` 闸门的**较小值**（`upstreamConcurrency()`），所以调高其中一个不会让 sub2api 发出超过本地上限的请求；后台保存并发后也会把该值同步回 sub2api 账号 |
 | `forward.kimi_max_concurrency` | 默认 1，每个 worker 的 Kimi 并发上限 |
-| `constraints.disabled_models` | 默认排除当前实测无容量的三个 DeepSeek 型号；它们仍会在目录中显示，清空数组可重新启用 |
+| `constraints.disabled_models` | 默认空数组。可列出要禁用的模型 |
 | `constraints.kimi_default_effort` | 默认 low；保留调用方显式推理配置，空字符串关闭默认注入 |
 | `quota.enabled` / `quota.sync_notes` / `quota.interval_sec` | 默认开启查询和备注同步，每 300 秒一次 |
 | `diagnostics.timeout_sec` / `diagnostics.max_tokens` | bridge 检测默认 30 秒、128 token，不改变 sub2 内置测试超时 |
@@ -168,19 +168,17 @@ node mirasim-bridge.js serve
 | `accounts` | 列出独立 profile，不输出凭证 |
 | `test --model MODEL [--max-tokens 128] [--timeout-sec 30]` | 默认**经桥接器**发送真实请求；显式 `--direct` 直连所选后端 |
 | `groups` | 列出 sub2api 分组 |
-| `register` | 注册/更新并同步模型，账号保持暂停，交给健康循环或手动 resume 恢复 |
-| `pause` / `resume` | 手动改调度；resume 先验证模型同步成功 |
+| `register` | 注册或更新账号。启用 sync_models 时同步模型 |
+| `pause` / `resume` | 手动改调度。启用 sync_models 时，resume 先验证模型同步 |
 | `selftest` | 内置纯函数测试 |
 
 `pause` 不会永久覆盖正在运行的健康循环；需要维护时用 `systemctl stop mirasim-bridge`。单独执行 `register` 后，正在运行的服务若已缓存旧调度状态，应重启服务重新接管。
 
-新账号先在分组外创建，再暂停、加入目标分组和同步模型；既有账号先暂停再更新。`sync-upstream` 失败或模型为空时不得恢复。域名管理地址不代表异机，最终可达性由 sub2api 发起的同步验证。
+默认 `sub2api.sync_models: false`，保留 sub2api 已配置的模型映射。开启后，模型同步会获取上游目录、保存 `credentials.model_mapping` 并精确回读验证。开启同步时，桥接器会在更新既有账号前暂停调度。
 
-模型同步必须包括：获取上游目录 → 保存 `credentials.model_mapping` → GET models 精确回读。0.4.3 已实现完整流程，不再把平台默认的非空模型列表误认成同步成功。
+额度每 5 分钟写入账号备注，需在 sub2 账号列表列设置中开启。Kimi 默认使用 low effort，默认并发上限为 1。
 
-额度每 5 分钟写入账号 Notes/备注，需在 sub2 账号列表列设置中开启。DeepSeek 三个已知不可用型号默认禁用；Kimi 默认 low effort、并发 1，在默认总并发 2 下为其他模型保留容量。本轮 Kimi 实测仍在 45 秒超时，上游延迟未解决。
-
-429/529 使用本地退避，并尊重上游 `Retry-After`；503 不自动重试。仅在仍保留采样参数且 400 明确指出采样字段时，删除这些参数重试一次，重试结果继续经过鉴权/退避处理。
+默认关闭桥接器本地退避。开启 `backoff.enabled` 后，桥接器依据上游 429 或 529 响应和 `Retry-After` 计算等待时间。
 
 ## 文件与打包
 
