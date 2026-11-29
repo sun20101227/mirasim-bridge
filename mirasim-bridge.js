@@ -37,7 +37,7 @@ const spaceMessages = require('./lib/space-messages');
 const windowKeeper = require('./lib/window-keeper');
 const { pipeEvents, endWithStreamError, TerminalEvents } = require('./lib/sse');
 const { UsageObservation, storeFor: usageStoreFor } = require('./lib/usage');
-const VERSION = '0.9.15';
+const VERSION = '0.10.0';
 const IS_WIN = process.platform === 'win32';
 
 /**
