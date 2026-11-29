@@ -404,6 +404,58 @@ test('batch cancellation stops queued requests; retry selects only failed accoun
   assert.equal(p.run('batchCheck.items[0].state'),'passed');
 });
 
+test('bulk settings send only changed fields to every ticked account, across targets', async () => {
+  const p = page(({ data }) => ({ ...data, max_concurrency: data.max_concurrency ?? 2, kimi_max_concurrency: 1, saved: true }));
+  p.run(`fleetRows = [{target:'main',account:'first',summary:{}},{target:'main',account:'second',summary:{}},{target:'box2',account:'main',summary:{}}];
+    fleet = async () => {};
+    picked.add('main|first'); picked.add('box2|main');`);
+  p.get('bulk-dialog').showModal = () => {};
+  p.get('bulk-form').reset = () => {};
+  p.get('bulk-max').value = ''; p.get('bulk-kimi').value = '';
+  p.get('bulk-kimi-effort').value = 'keep'; p.get('bulk-fallback').value = 'keep';
+  p.get('bulk-gpt-effort').value = '';   // explicit "不改动（按客户端）" is a real value
+  await p.get('bulk-form').events.submit({ preventDefault() {} });
+  assert.deepEqual(p.calls.map(c => [c.target, c.data.account, c.operation]), [['main', 'first', 'settings'], ['box2', 'main', 'settings']]);
+  for (const c of p.calls) assert.deepEqual(Object.keys(c.data).sort(), ['account', 'gpt_default_effort']);
+  assert.equal(p.run('batchCheck.items.every(i => i.state === "passed")'), true);
+
+  p.get('bulk-gpt-effort').value = 'keep';
+  await p.get('bulk-form').events.submit({ preventDefault() {} });
+  assert.equal(p.calls.length, 2, 'nothing to change sends nothing');
+  assert.match(p.get('notice-text').textContent, /没有要修改的项/);
+});
+
+test('bulk model toggles apply a family or one model to every ticked account; missing families are skipped', async () => {
+  const p = page(({ operation, data }) => {
+    if (operation === 'models/family' && data.account === 'second') throw Error('上游目录中没有这个系列的模型');
+    return { saved: true, changed: 2 };
+  });
+  p.run(`fleetRows = [{target:'main',account:'first',summary:{}},{target:'main',account:'second',summary:{}},{target:'box2',account:'main',summary:{}}];
+    fleet = async () => {};
+    picked.add('main|first'); picked.add('main|second'); picked.add('box2|main');
+    ask = async () => true;`);
+  p.get('bulk-models-dialog').showModal = () => {};
+  p.get('bulk-models-form').reset = () => {};
+  p.get('bulk-model-action').value = 'disable'; p.get('bulk-model-kind').value = 'family'; p.get('bulk-model-family').value = 'deepseek';
+  await p.get('bulk-models-form').events.submit({ preventDefault() {} });
+  assert.deepEqual(p.calls.map(c => [c.target, c.data.account, c.operation, c.data.family, c.data.enabled]),
+    [['main', 'first', 'models/family', 'deepseek', false], ['main', 'second', 'models/family', 'deepseek', false], ['box2', 'main', 'models/family', 'deepseek', false]]);
+  assert.equal(p.run('JSON.stringify(batchCheck.items.map(i => i.state))'), JSON.stringify(['passed', 'partial', 'passed']));
+
+  p.calls.length = 0;
+  p.get('bulk-model-action').value = 'enable'; p.get('bulk-model-kind').value = 'model'; p.get('bulk-model-id').value = ' deepseek-flash ';
+  await p.get('bulk-models-form').events.submit({ preventDefault() {} });
+  assert.deepEqual(p.calls.map(c => [c.data.account, c.operation, c.data.id, c.data.enabled]),
+    [['first', 'model', 'deepseek-flash', true], ['second', 'model', 'deepseek-flash', true], ['main', 'model', 'deepseek-flash', true]]);
+
+  // Disabling asks first; declining sends nothing.
+  p.calls.length = 0;
+  p.run('ask = async () => false;');
+  p.get('bulk-model-action').value = 'disable';
+  await p.get('bulk-models-form').events.submit({ preventDefault() {} });
+  assert.equal(p.calls.length, 0);
+});
+
 test('anonymous report uses an explicit field list and excludes credentials, labels, addresses and raw errors', () => {
   const p=page(()=>{throw Error('report must not make requests');});
   p.run(`bridgeVersion='0.8.6';fleetLoadedAt=new Date().toISOString();fleetRows=[{target:'private-host',account:'private-profile',error:'Bearer private-error',version:'0.8.6',summary:{account_name:'private@example.com',bridge_secret:'private-key',admin_api_key:'private-admin',public_base_url:'https://private-host',membership:{available:true,plan:'private-plan',account_ref:'private-hash',expires_at:'2099-01-01',observed_at:new Date().toISOString()},quota:{available:true,windows:[{name:'5h',remaining_percent:25},{name:'private-window',remaining_percent:10}]},counters:{total:3,secret:'private-counter'},sub2api:{schedulable:'on',reachable:true}}}];

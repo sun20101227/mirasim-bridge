@@ -24,11 +24,12 @@ let deploymentRunning = false, modelsUpdatedAt = 0;
 let releaseCheckedAt = 0, lastRegularPoll = 0;
 let groupsReadAt = 0, groupsFlight = null;
 let fleetLoadedAt = null, batchCheck = null;
+const picked = new Set();   // identities of accounts ticked for a batch action
 let usageData = null, usageFor = '';
 const PRICE_FIELDS = { input: 'price-input', output: 'price-output', cache_read: 'price-cache-read', cache_write: 'price-cache-write' };
 const FLAG_LABELS = { unavailable: '状态读取失败', quota_exhausted: '个人额度已耗尽', low_quota: '个人额度不超过 10%',
   expired: '历史套餐已到期', expiring: '历史套餐三天内到期',
-  cooldown: '上游退避中', unreachable: 'sub2 反向未通', upstream: '上游未就绪',
+  cooldown: '上游退避中', unreachable: 'sub2api 连不上', upstream: '上游未连通',
   reauth: '登录失效，需要重新登录' };
 function personalRemainingPct(q) {
   if (!q?.available || q.stale || q.unmetered) return null;
@@ -148,7 +149,7 @@ function renderChanged(id, value, draw) {
   draw(element); renderCache.set(element, signature);
 }
 function markRefreshed() {
-  $('refreshed').hidden = false; $('refreshed').textContent = '自动同步于 ' + new Date().toLocaleTimeString();
+  $('refreshed').hidden = false; $('refreshed').textContent = '更新于 ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 /**
  * Field-level error association. A global notice is not enough for a form: a
@@ -220,7 +221,7 @@ function formWritable(id, scope = selected) {
 for (const id of ['settings-form', 'codex-form', 'keeper-form', 'pricing-form']) {
   for (const event of ['input', 'change']) $(id).addEventListener(event, () => dirtyForms.set(id, identity()));
 }
-const titles = { overview: '运行概览', accounts: '账号管理', models: '模型目录', usage: '用量统计', logs: '运行日志', release: '版本与升级' };
+const titles = { overview: '总览', accounts: '账号设置', models: '模型', usage: '用量', logs: '日志', release: '升级' };
 const VIEWS = Object.keys(titles);
 
 // ---- theme -----------------------------------------------------------------
@@ -260,7 +261,7 @@ const FAMILY_NAMES = { claude: 'Claude', gpt: 'GPT', deepseek: 'DeepSeek', kimi:
 const familyName = (f) => FAMILY_NAMES[f] || (f ? f.charAt(0).toUpperCase() + f.slice(1) : '其他');
 const familyOrder = (f) => (KNOWN.includes(f) ? KNOWN.indexOf(f) : 10);
 const ACTIONS = { deploy: '升级', rollback: '回退', start: '启动容器', stop: '停止容器', attach: '启动独立容器', 'account/host': '托管账号', 'account/import': '导入账号', 'account/unhost': '移出托管', 'account/pause': '暂停调度', 'account/resume': '恢复调度', model: '模型启停', 'models/family': '系列启停', settings: '运行设置', codex: 'Codex 账号', test: '模型测试', 'login/start': '发起登录', 'login/complete': '完成登录' };
-const SCHED = { on: ['已入池', 'ok'], off: ['已暂停', 'warn'], unmanaged: ['未接管', ''], unknown: ['等待确认', 'warn'] };
+const SCHED = { on: ['接单中', 'ok'], off: ['已暂停', 'warn'], unmanaged: ['未接入 sub2api', ''], unknown: ['确认中', 'warn'] };
 Object.assign(ACTIONS, { 'account/access': '查看接入密钥', 'account/check': '检测账号连接' });
 Object.assign(ACTIONS, { 'membership/refresh': '查询会员状态', 'window-keeper': '窗口任务设置', 'window-keeper/check': '检查额度窗口' });
 async function groups() {
@@ -462,7 +463,7 @@ async function keeperCard() {
 function quotaMini(quota, spaceCredit) {
   const box = node('div', '', 'quota-mini');
   if (!quota || !quota.available || quota.stale) {
-    box.append(node('span', quota?.stale ? '个人额度已过期' : '个人额度未知', 'hint'));
+    box.append(node('span', quota?.stale ? '个人额度待更新' : '个人额度未知', 'hint'));
   } else if (quota.unmetered) {
     box.append(node('span', '个人：不计量', 'hint'));
   } else {
@@ -515,10 +516,18 @@ async function fleet() {
   for (const r of rows) {
     const id = identity(r), a = r.summary;
     if (!fleetNodes.has(id)) {
-      const row = node('button', '', 'fleet-row'); row.type = 'button'; fleetNodes.set(id, row);
+      const wrap = node('div', '', 'fleet-item');
+      const tick = document.createElement('input'); tick.type = 'checkbox'; tick.className = 'fleet-pick';
+      tick.addEventListener('change', () => { if (tick.checked) picked.add(id); else picked.delete(id); renderPicked(); });
+      const row = node('button', '', 'fleet-row'); row.type = 'button';
       row.addEventListener('click', guarded(async () => { await selectAccount({ target: r.target, account: r.account }); }));
+      wrap.append(tick, row); wrap.row = row; wrap.tick = tick;
+      fleetNodes.set(id, wrap);
     }
-    const row = fleetNodes.get(id); row.classList.toggle('current', sameAccount(r));
+    const wrap = fleetNodes.get(id), row = wrap.row;
+    wrap.tick.checked = picked.has(id);
+    wrap.tick.setAttribute('aria-label', `选择 ${label(r)}`);
+    row.classList.toggle('current', sameAccount(r));
     renderChanged(row, [a, r.error], () => {
     const name = node('div', '', 'fleet-name'); name.append(node('b', label(r)), node('span', a.account_name ? `sub2: ${a.account_name}` : r.error || '', 'hint'));
     if (spaceIsPaying(a.space_credit)) {
@@ -530,7 +539,7 @@ async function fleet() {
     if (r.error) state.append(pill('无法连接', 'bad'));
     else {
       const [text, tone] = SCHED[a.sub2api?.schedulable] || SCHED.unknown; state.append(pill(a.hold ? '手动暂停' : text, a.hold ? 'warn' : tone));
-      if (a.sub2api?.managed && !a.sub2api.reachable) state.append(pill('反向未通', 'warn'));
+      if (a.sub2api?.managed && !a.sub2api.reachable) state.append(pill('sub2api 连不上', 'warn'));
       if (a.needs_reauth) {
         state.append(pill('需要重新登录', 'bad'));
       } else if (a.relay && a.relay.ready === false) {
@@ -539,7 +548,7 @@ async function fleet() {
         const failure = a.last_probe_failure;
         const quota = failure?.kind === 'quota';
         const waitMin = a.probe_cooldown_sec_left ? Math.ceil(a.probe_cooldown_sec_left / 60) : (failure?.retry_after_sec ? Math.round(failure.retry_after_sec / 60) : 0);
-        state.append(pill(quota ? (waitMin ? `额度用尽 · 冷却 ${waitMin}分` : '额度用尽') : '上游未就绪', quota ? 'warn' : 'bad'));
+        state.append(pill(quota ? (waitMin ? `额度用完 · ${waitMin} 分钟后重试` : '额度用完') : '上游未连通', quota ? 'warn' : 'bad'));
       }
       if (a.sub2api_codex?.managed) state.append(pill(`Codex ${SCHED[a.sub2api_codex.schedulable]?.[0] || '等待'}`, a.sub2api_codex.schedulable === 'on' ? 'info' : ''));
     }
@@ -548,33 +557,40 @@ async function fleet() {
     row.replaceChildren(name, state, quotaMini(a.quota, a.space_credit), load);
     });
   }
-  renderFleet(); renderAlerts();
   for (const id of fleetNodes.keys()) if (!rows.some(r => identity(r) === id)) fleetNodes.delete(id);
+  for (const id of [...picked]) if (!fleetNodes.has(id)) picked.delete(id);
+  renderFleet(); renderAlerts(); renderPicked();
 }
 
 function renderFleet() {
   const rows = visibleAccounts(), on = fleetRows.filter(r => r.summary.sub2api?.schedulable === 'on').length;
-  $('fleet-summary').textContent = `显示 ${rows.length} / ${fleetRows.length} 个账号 · ${on} 个在池中`;
+  // Search, filters and the alert list only earn their space once there are enough accounts to lose one.
+  const few = fleetRows.length <= 4;
+  const bar = $('account-search').closest ? $('account-search').closest('.filter-bar') : null;
+  if (bar) bar.hidden = few && !$('account-search').value && ($('account-filter').value || 'all') === 'all';
+  $('account-alerts').dataset.few = few ? 'yes' : 'no';
+  $('fleet-summary').textContent = `${fleetRows.length} 个账号，${on} 个接单中${rows.length !== fleetRows.length ? `，显示 ${rows.length} 个` : ''}`;
   renderChanged('fleet', rows.map(r => identity(r)), box => box.replaceChildren(...(rows.length
-    ? rows.map(r => fleetNodes.get(identity(r))) : [empty('没有匹配的账号。可清除搜索或切换筛选条件。')])));
+    ? rows.map(r => fleetNodes.get(identity(r))) : [empty('没有匹配的账号。')])));
 }
 function renderAlerts() {
   const rows = fleetRows.map(r => ({ row: r, flags: accountFlags(r) })).filter(r => r.flags.length);
   const counts = { reauth: 0, quota_exhausted: 0, low_quota: 0, other: 0 };
   for (const item of rows) for (const flag of item.flags) { if (flag in counts) counts[flag]++; else counts.other++; }
   renderChanged('account-alerts', [rows.map(r => [identity(r.row), r.row.summary.account_name, r.flags]), counts], box => {
+    // Nothing wrong → render nothing; a row of "0" counters is noise.
     box.replaceChildren();
+    if (!rows.length) return;
     const top = node('div', '', 'alert-summary');
-    for (const [name, count, tone] of [['登录失效', counts.reauth, 'bad'], ['个人额度耗尽', counts.quota_exhausted, 'bad'], ['个人额度偏低', counts.low_quota, 'warn'], ['其他状态', counts.other, 'info']]) top.append(pill(`${name} ${count}`, count ? tone : ''));
+    for (const [name, count, tone] of [['登录失效', counts.reauth, 'bad'], ['个人额度用完', counts.quota_exhausted, 'bad'], ['个人额度偏低', counts.low_quota, 'warn'], ['其他问题', counts.other, 'info']]) if (count) top.append(pill(`${name} ${count}`, tone));
     box.append(top);
-    if (!rows.length) { box.append(empty('当前已读取的账号没有登录失效、额度耗尽或连接异常提醒。')); return; }
     for (const {row,flags} of rows.slice(0,10)) {
       const button = node('button', '', 'account-alert'); button.type = 'button';
       button.append(node('b', row.summary.account_name || label(row)), node('span', flags.map(f => FLAG_LABELS[f] || f).join(' · '), 'hint'));
       button.addEventListener('click', guarded(async () => { await selectAccount({target:row.target,account:row.account}); await showView('accounts'); }));
       box.append(button);
     }
-    if (rows.length > 10) box.append(node('p', `另有 ${rows.length - 10} 个提醒，可在账号列表选择“需要关注”查看。`, 'hint'));
+    if (rows.length > 10) box.append(node('p', `还有 ${rows.length - 10} 个，筛选“有问题的”可以看到全部。`, 'hint'));
   });
 }
 
@@ -584,30 +600,35 @@ function renderBatch() {
   $('retry-checks').hidden = Boolean(task?.running) || !task?.items.some(i => i.state === 'failed');
   if (!task) return;
   const done = task.items.filter(i => ['passed','partial','failed'].includes(i.state)).length;
-  $('batch-progress').textContent = `${task.running ? task.cancelled ? '正在停止' : '正在检测' : task.cancelled ? '已停止' : '检测完成'} · ${done} / ${task.items.length} · 失败 ${task.items.filter(i=>i.state==='failed').length}`;
+  const verb = task.verb || '检测';
+  $('batch-progress').textContent = `${task.running ? task.cancelled ? '正在停止' : `正在${verb}` : task.cancelled ? '已停止' : `${verb}完成`} · ${done} / ${task.items.length} · 失败 ${task.items.filter(i=>i.state==='failed').length}`;
   renderChanged(box, task.items.map(i => [identity(i), i.state, i.message]), () => {
     box.replaceChildren(...task.items.map(item => {
       const row = node('div', '', 'batch-result');
-      row.append(node('b', item.name), node('span', item.message || ({queued:'等待检测',running:'检测中…',cancelled:'未执行'}[item.state] || ''), 'hint'),
-        pill(({queued:'等待',running:'检测中',passed:'通过',partial:'部分通过',failed:'未通过',cancelled:'已取消'})[item.state], item.state==='passed'?'ok':item.state==='failed'?'bad':item.state==='partial'?'warn':''));
+      row.append(node('b', item.name), node('span', item.message || ({queued:'等待',running:`${task.verb || '检测'}中…`,cancelled:'未执行'}[item.state] || ''), 'hint'),
+        pill(({queued:'等待',running:'进行中',passed:task.verb && task.verb !== '检测' ? '完成' : '通过',partial:'部分通过',failed:'失败',cancelled:'已取消'})[item.state], item.state==='passed'?'ok':item.state==='failed'?'bad':item.state==='partial'?'warn':''));
       return row;
     }));
   });
 }
-async function runBatch(rows) {
-  if (batchCheck?.running) throw Error('批量检测正在进行，请先停止或等待完成');
-  if (!rows.length) throw Error('没有匹配的账号可检测');
-  const task = {running:true,cancelled:false,items:rows.map(r=>({target:r.target,account:r.account,name:r.summary?.account_name||r.name||label(r),state:'queued'}))};
+/** The default batch job: connection check, no inference. */
+const CHECK_JOB = { verb: '检测', run: async (item) => {
+  const r = await checkConnection(item.target, item.account);
+  return { state: !r.ok ? 'failed' : r.sub2api.ok === true ? 'passed' : 'partial',
+    message: `${r.bridge.ok ? 'bridge 已通' : 'bridge 未通'} · ${r.sub2api.ok === true ? 'sub2api 已通' : r.sub2api.ok === false ? 'sub2api 未通' : 'sub2api 未注册/未测试'}` };
+} };
+/** Run one job over many accounts, one at a time, with stop and retry-failed. */
+async function runBatch(rows, job = CHECK_JOB) {
+  if (batchCheck?.running) throw Error('上一个批量操作还在进行，请先停止或等它完成');
+  if (!rows.length) throw Error('没有选中账号');
+  const task = {running:true,cancelled:false,job,verb:job.verb,items:rows.map(r=>({target:r.target,account:r.account,name:r.summary?.account_name||r.name||label(r),state:'queued'}))};
   batchCheck = task; renderBatch();
   try {
     for (const item of task.items) {
       if (task.cancelled) break;
       item.state = 'running'; renderBatch();
-      try {
-        const r = await checkConnection(item.target,item.account);
-        item.state = !r.ok ? 'failed' : r.sub2api.ok === true ? 'passed' : 'partial';
-        item.message = `${r.bridge.ok ? 'bridge 已通' : 'bridge 未通'} · ${r.sub2api.ok === true ? 'sub2 已通' : r.sub2api.ok === false ? 'sub2 未通' : 'sub2 未注册/未测试'}`;
-      } catch (err) { item.state='failed'; item.message=err.message; }
+      try { Object.assign(item, await job.run(item)); }
+      catch (err) { item.state='failed'; item.message=err.message; }
       renderBatch();
     }
   } finally {
@@ -615,6 +636,7 @@ async function runBatch(rows) {
     for (const item of task.items) if (item.state==='queued') item.state='cancelled';
     renderBatch();
   }
+  if (job !== CHECK_JOB) await fleet().catch(() => {});
 }
 
 function renderTrend(history) {
@@ -630,12 +652,12 @@ function renderTrend(history) {
     okEl.style.height = `${(ok / max) * 100}%`; errEl.style.height = `${(err / max) * 100}%`; fbEl.style.height = fb ? '3px' : '0';
     bar.append(errEl, okEl, fbEl); box.append(bar);
   }
-  $('trend-summary').textContent = total ? `60 分钟 ${total.toLocaleString()} 次 · 成功率 ${Math.round((okTotal / total) * 100)}%` : '最近 60 分钟没有请求';
+  $('trend-summary').textContent = total ? `${total.toLocaleString()} 次，成功率 ${Math.round((okTotal / total) * 100)}%` : '没有请求';
 }
 function renderLatency(latency) {
   const box = $('latency'); box.replaceChildren();
   const rows = Object.entries(latency || {}).sort((a, b) => b[1].count - a[1].count).slice(0, 12);
-  if (!rows.length) { box.append(empty('还没有请求样本')); return; }
+  if (!rows.length) { box.append(empty('还没有请求')); return; }
   for (const [model, l] of rows) {
     const row = node('div', '', 'lat-row'), name = node('div', '', 'lat-name');
     name.append(node('b', model), node('span', `${l.count} 次 · 成功 ${l.count ? Math.round((l.ok / l.count) * 100) : 0}% · ${l.last_at ? relative(Date.parse(l.last_at)) : ''}`, 'hint'));
@@ -682,43 +704,42 @@ async function spaceCard(force = false) {
   spacesCache = { at: Date.now(), key };
   $('space-time').textContent = `读取于 ${new Date().toLocaleTimeString()}`;
   const rows = data.spaces || [];
-  if (!rows.length) { box.replaceChildren(empty('这个账号没有可见的空间或机器')); return; }
+  if (!rows.length) { box.replaceChildren(empty('这个账号没有空间')); return; }
   box.replaceChildren(...rows.map((row) => {
     const c = row.credit || {};
     const card = node('div', '', 'space-row');
     card.dataset.funded = c.space_funded ? 'yes' : 'no';
     const head = node('div', '', 'space-head');
-    head.append(node('strong', row.name || row.node_id), node('span', row.kind === 'managed' ? '空间' : '机器', 'chip'));
-    head.append(node('span', c.payer === 'space' ? '当前扣费：空间额度' : '当前扣费：个人额度', c.payer === 'space' ? 'chip ok' : 'chip'));
+    head.append(node('strong', row.name || row.node_id), node('span', row.kind === 'managed' ? '云空间' : '电脑', 'chip'));
+    if (c.payer === 'space') head.append(node('span', '正在用它付费', 'chip ok'));
     card.append(head);
-    card.append(node('div', row.node_id, 'hint mono'));
-    if (c.balance === null || c.balance === undefined) {
+    const known = c.balance !== null && c.balance !== undefined;
+    if (!known) {
       card.append(node('p', c.error ? `余额读取失败：${c.error}` : '余额未知', 'hint'));
+    } else if (!(c.funded > 0)) {
+      card.append(node('p', '还没充值', 'hint'));
     } else {
       const line = node('div', '', 'space-balance');
-      line.append(node('b', fmtUnits(Number(c.balance))), node('span', ` / ${fmtUnits(Number(c.funded ?? 0))} 已充值（空间池）`));
+      line.append(node('b', fmtUnits(Number(c.balance))), node('span', ` 剩余，共充值 ${fmtUnits(Number(c.funded))}`));
       card.append(line);
-      const pct = c.funded > 0 ? Math.max(0, Math.min(100, (c.balance / c.funded) * 100)) : 0;
+      const pct = Math.max(0, Math.min(100, (c.balance / c.funded) * 100));
       const meter = node('div', '', 'meter'), fill = document.createElement('i');
       fill.style.width = pct + '%'; meter.append(fill); card.append(meter);
-      const meDetail = c.me && (c.me.cap != null || c.me.used != null)
-        ? ` · 本人已用 ${fmtUnits(Number(c.me.used ?? 0))}${c.me.cap != null ? ` / 上限 ${fmtUnits(Number(c.me.cap))}` : ''}`
-        : '';
-      card.append(node('p', `空间已用 ${fmtUnits(Number(c.used ?? 0))}${meDetail}${c.empty_reason ? ` · ${c.empty_reason === 'space_empty' ? '空间未充值' : c.empty_reason}` : ''}`, 'hint'));
+      if (c.me?.cap != null) card.append(node('p', `你的上限 ${fmtUnits(Number(c.me.cap))}，已用 ${fmtUnits(Number(c.me.used ?? 0))}`, 'hint'));
     }
-    const canSwitchToSpace = c.balance !== null && c.balance !== undefined && c.payer !== 'space';
+    // An unfunded space cannot pay; offering the switch only to bounce back is a dead button.
+    const canSwitchToSpace = known && c.payer !== 'space' && Number(c.balance) > 0;
     if (canSwitchToSpace) {
-      const btn = node('button', '改用空间额度付费', 'secondary');
+      const btn = node('button', '用这个空间付费', 'secondary small');
       btn.type = 'button';
       btn.addEventListener('click', guarded(async () => {
         const scope2 = { ...selected };
-        if (!c.space_funded) { notice(`${row.name || row.node_id} 余额为 0，切换后会自动回落到个人额度。`, true); }
         btn.disabled = true;
         try {
           const r = await api('space-pool', scoped({ node: row.node_id, mode: 'space', confirm: true }, scope2), scope2.target);
           if (!sameAccount(scope2)) return;
           const after = r.credit;
-          notice(`${row.name || row.node_id} 已切换为空间额度付费${after && after.balance != null ? `，空间余额 ${fmtUnits(Number(after.balance))}` : ''}。后续请求将从该空间扣费。`,
+          notice(`之后的请求从「${row.name || row.node_id}」扣费${after && after.balance != null ? `，余额 ${fmtUnits(Number(after.balance))}` : ''}。`,
             !after || !after.space_funded);
           spacesCache.at = 0; await spaceCard(true);
         } catch (err) { notice(`切换失败：${err.message}`, true); }
@@ -727,8 +748,7 @@ async function spaceCard(force = false) {
       card.append(btn);
     } else if (c.payer === 'space') {
       const actions = node('div', '', 'row');
-      actions.append(node('p', '当前由该空间池扣费（不消耗个人额度）', 'hint ok-text'));
-      const backBtn = node('button', '切回个人额度', 'quiet small');
+      const backBtn = node('button', '改回个人额度付费', 'quiet small');
       backBtn.type = 'button';
       backBtn.addEventListener('click', guarded(async () => {
         const scope2 = { ...selected };
@@ -736,7 +756,7 @@ async function spaceCard(force = false) {
         try {
           await api('space-pool', scoped({ node: row.node_id, mode: 'personal', confirm: true }, scope2), scope2.target);
           if (!sameAccount(scope2)) return;
-          notice(`${row.name || row.node_id} 已切回个人额度付费。`);
+          notice('之后的请求改回从个人额度扣费。');
           spacesCache.at = 0; await spaceCard(true);
         } catch (err) { notice(`切回失败：${err.message}`, true); }
         finally { backBtn.disabled = false; }
@@ -851,23 +871,23 @@ async function overview() {
   const scheduling = sub.schedulable || runtime.schedulable;
   const sched = runtime.hold ? ['手动暂停', 'warn'] : SCHED[scheduling] || SCHED.unknown;
   stat('stat-schedule', sched[0], sched[1]);
-  $('reach').textContent = (sub.reachable ?? runtime.reachable) ? 'sub2 → bridge 可达' : '反向连接待确认';
+  $('reach').textContent = (sub.reachable ?? runtime.reachable) ? 'sub2api 能连上' : 'sub2api 还没连上';
   stat('stat-inflight', String(runtime.inflight ?? '—'));
   $('stat-inflight').querySelector('span').textContent = runtime.kimi_inflight ? `其中 Kimi ${runtime.kimi_inflight} 个` : `上限 ${s.max_concurrency ?? '—'}`;
   const me = (runtime.accounts || []).find((a) => a.key === selected.account) || {};
   const okAt = runtime.last_upstream_ok_at ? Date.parse(runtime.last_upstream_ok_at) : null;
   stat('stat-upstream', okAt ? relative(okAt) : '尚无', okAt && Date.now() - okAt < 3600e3 ? 'ok' : okAt ? 'warn' : '');
-  $('upstream-sub').textContent = me.relay ? (me.relay.ready ? 'relay 就绪' : 'relay 未就绪') : runtime.backoff_sec_left ? `退避中 ${runtime.backoff_sec_left}s` : `运行 ${Number.isFinite(runtime.uptime_sec) ? (runtime.uptime_sec >= 86400 ? `${Math.floor(runtime.uptime_sec / 86400)} 天` : `${Math.floor(runtime.uptime_sec / 3600)} 小时`) : '—'}`;
+  $('upstream-sub').textContent = me.relay ? (me.relay.ready ? 'Mirasim 已连通' : 'Mirasim 未连通') : runtime.backoff_sec_left ? `退避中 ${runtime.backoff_sec_left}s` : `运行 ${Number.isFinite(runtime.uptime_sec) ? (runtime.uptime_sec >= 86400 ? `${Math.floor(runtime.uptime_sec / 86400)} 天` : `${Math.floor(runtime.uptime_sec / 3600)} 小时`) : '—'}`;
   if (runtime.backoff_sec_left) $('upstream-sub').textContent = `上游限流退避中 ${runtime.backoff_sec_left}s`;
 
   const codex = runtime.sub2api_codex || {};
-  const codexText = codex.managed ? `${SCHED[codex.schedulable]?.[0] || '等待确认'}${codex.reachable ? '' : ' · 反向连接待确认'}` : '未启用';
-  const kind = selected.account !== 'main' ? '托管账号（与主账号同一地址，按密钥区分）' : runtime.hosting ? '主账号（本 bridge）' : '独立 bridge';
+  const codexText = codex.managed ? `${SCHED[codex.schedulable]?.[0] || '确认中'}${codex.reachable ? '' : ' · sub2api 还没连上'}` : '未启用';
+  const kind = selected.account !== 'main' ? '托管账号（与主账号共用地址）' : runtime.hosting ? '主账号' : '独立 bridge';
   const up = runtime.uptime_sec;
-  const info = { '当前账号': label(selected), '类型': kind, 'sub2 账号名': s.account_name, '配置分组': (s.group_ids || []).join(', ') || '未设置', '上游地址': s.public_base_url || '（本机端口）', '并发上限': `总 ${s.max_concurrency ?? '—'} · Kimi ${s.kimi_max_concurrency ?? '—'}`, 'Kimi 推理档': s.kimi_default_effort === undefined ? '—' : (s.kimi_default_effort || '不干预'), 'Codex 账号': codexText, '模型被替换时': s.model_fallback === 'forbid' ? '中断本轮' : '照常回复并记录', '进程运行时间': Number.isFinite(up) ? (up >= 86400 ? `${Math.floor(up / 86400)} 天 ${Math.floor(up % 86400 / 3600)} 小时` : `${Math.floor(up / 3600)} 小时 ${Math.floor(up % 3600 / 60)} 分`) : '—' };
+  const info = { '账号': label(selected), '类型': kind, 'sub2api 账号名': s.account_name, 'sub2api 分组': (s.group_ids || []).join(', ') || '未设置', 'sub2api 访问地址': s.public_base_url || '本机端口', '并发上限': `${s.max_concurrency ?? '—'}（Kimi ${s.kimi_max_concurrency ?? '—'}）`, 'Kimi 推理档': s.kimi_default_effort === undefined ? '—' : (s.kimi_default_effort || '不改动'), 'Codex 账号': codexText, '模型被替换时': s.model_fallback === 'forbid' ? '中断' : '照常返回', '已运行': Number.isFinite(up) ? (up >= 86400 ? `${Math.floor(up / 86400)} 天 ${Math.floor(up % 86400 / 3600)} 小时` : `${Math.floor(up / 3600)} 小时 ${Math.floor(up % 3600 / 60)} 分`) : '—' };
   for (const id of ['connection', 'account-info']) renderChanged(id, [identity(read.scope), info], box => { box.replaceChildren(); for (const [k, v] of Object.entries(info)) box.append(node('dt', k), node('dd', v)); });
   $('selected-title').textContent = label(selected);
-  $('selected-sub').textContent = `${sched[0]} · sub2 账号 ${s.account_name || '—'}`;
+  $('selected-sub').textContent = `${sched[0]} · sub2api 账号 ${s.account_name || '—'}`;
   const container = selected.account === 'main' && host;
   $('start-account').hidden = !container; $('stop-account').hidden = !container;
   $('pause-account').hidden = Boolean(runtime.hold); $('resume-account').hidden = !runtime.hold;
@@ -886,8 +906,8 @@ async function overview() {
   const quota = runtime.quota || {};
   renderChanged('quota', [identity(read.scope), quota, Math.floor(Date.now() / 60000)], () => {
   $('quota').replaceChildren();
-  $('quota-time').textContent = quota.observed_at ? `采样于 ${relative(Date.parse(quota.observed_at) || quota.observed_at)}${quota.stale ? ' · 已过期' : ''}` : '等待首次采样';
-  if (!quota.available || quota.stale) $('quota').append(empty('当前个人额度未知或快照已过期，请勿把旧值当作实时余额。'));
+  $('quota-time').textContent = quota.observed_at ? `${relative(Date.parse(quota.observed_at) || quota.observed_at)}更新${quota.stale ? '（已过时）' : ''}` : '尚未读取';
+  if (!quota.available || quota.stale) $('quota').append(empty(quota.stale ? '数据已过时，等下一次自动读取。' : '还没读到个人额度。'));
   else if (quota.unmetered) $('quota').append(empty('上游标记为不计量'));
   if (quota.available && !quota.stale) for (const w of quota.windows || []) {
     const pct = w.remaining_percent, box = node('div', '', 'quota-window');
@@ -1033,7 +1053,7 @@ async function profiles() {
   const hostingSupported = fleetRows.some((r) => r.target === 'main' && r.hosting);
   renderChanged('profiles', [rows, [...containers], hostingSupported], () => {
   $('profiles').replaceChildren();
-  if (!rows.length) $('profiles').append(empty('还没有独立 profile。点击“新增账号”开始。'));
+  if (!rows.length) $('profiles').append(empty('没有了。点右上角“添加账号”登录一个新账号。'));
   for (const p of rows) {
     const row = node('div', '', 'profile-row'), name = node('div', '', 'profile-name');
     name.append(node('span', p.profile));
@@ -1490,7 +1510,7 @@ function setSelectedAccount(scope) {
   renderConnection();
   // Hide stale model data only on an actual account switch, never on polling.
   if (changed) { $('models').replaceChildren(); renderCache.delete($('models')); $('family-card').hidden = true; }
-  for (const [id, row] of fleetNodes) row.classList.toggle('current', id === identity());
+  for (const [id, wrap] of fleetNodes) (wrap.row || wrap).classList.toggle('current', id === identity());
 }
 async function selectAccount(scope) {
   setSelectedAccount(scope);
@@ -1614,7 +1634,7 @@ $('notice-close').addEventListener('click', () => { $('notice').hidden = true; }
 $('login-form').addEventListener('submit', guarded(async () => {
   key = $('key').value.trim(); if (!/^[a-f0-9]{64}$/.test(key)) throw Error('请输入有效的 64 位管理密钥');
   if (host) await api('targets'); else await api('summary');
-  $('key').value = ''; $('login-box').hidden = true; $('workspace').hidden = false; notice('已连接后台');
+  $('key').value = ''; $('login-box').hidden = true; $('workspace').hidden = false;
   await fleet();
   try { await refresh(); } catch (err) { notice(err.message, true); }
   schedulePoll();
@@ -1735,7 +1755,107 @@ $('check-all-accounts').addEventListener('click', guarded(async () => {
 }));
 $('check-filtered-accounts').addEventListener('click', guarded(() => runBatch(visibleAccounts())));
 $('stop-checks').addEventListener('click', () => { if (batchCheck?.running) { batchCheck.cancelled=true; renderBatch(); } });
-$('retry-checks').addEventListener('click', guarded(() => runBatch((batchCheck?.items || []).filter(i=>i.state==='failed'))));
+$('retry-checks').addEventListener('click', guarded(() => runBatch((batchCheck?.items || []).filter(i=>i.state==='failed'), batchCheck?.job || CHECK_JOB)));
+
+// ---- Bulk actions over ticked accounts -------------------------------------
+function pickedRows() { return fleetRows.filter(r => picked.has(identity(r))); }
+function renderPicked() {
+  const n = picked.size, total = fleetRows.length;
+  $('bulk-count').textContent = n ? `已选 ${n} 个` : '勾选账号后可批量操作';
+  for (const id of ['bulk-pause', 'bulk-resume', 'bulk-check', 'bulk-settings', 'bulk-models', 'bulk-clear']) $(id).disabled = !n;
+  $('pick-all').checked = n > 0 && n === total;
+  $('pick-all').indeterminate = n > 0 && n < total;
+}
+$('pick-all').addEventListener('change', () => {
+  const rows = visibleAccounts();
+  if ($('pick-all').checked) for (const r of rows) picked.add(identity(r)); else picked.clear();
+  for (const [id, wrap] of fleetNodes) if (wrap.tick) wrap.tick.checked = picked.has(id);
+  renderPicked();
+});
+$('bulk-clear').addEventListener('click', () => { picked.clear(); for (const wrap of fleetNodes.values()) if (wrap.tick) wrap.tick.checked = false; renderPicked(); });
+$('bulk-check').addEventListener('click', guarded(() => runBatch(pickedRows())));
+$('bulk-pause').addEventListener('click', guarded(async () => {
+  const rows = pickedRows();
+  if (!await ask({ title: `暂停这 ${rows.length} 个账号的调度？`, message: 'sub2api 会立即停止给它们派请求，直到恢复。', confirmLabel: '全部暂停', tone: 'danger' })) return;
+  await runBatch(rows, { verb: '暂停', run: async (item) => {
+    const r = await api('account/pause', { account: item.account }, item.target);
+    return r.paused ? { state: 'passed', message: '已暂停' } : { state: 'partial', message: r.managed ? 'sub2api 未确认暂停' : '未接入 sub2api，已标记为保持暂停' };
+  } });
+}));
+$('bulk-resume').addEventListener('click', guarded(() => runBatch(pickedRows(), { verb: '恢复', run: async (item) => {
+  const r = await api('account/resume', { account: item.account }, item.target);
+  return { state: 'passed', message: r.note || '已恢复' };
+} })));
+$('bulk-settings').addEventListener('click', () => {
+  $('bulk-form').reset();
+  $('bulk-dialog-title').textContent = `批量设置 ${picked.size} 个账号`;
+  $('bulk-dialog').showModal();
+});
+$('bulk-close').addEventListener('click', () => $('bulk-dialog').close());
+
+// ---- Batch model enable/disable -----------------------------------------------
+function bulkModelKindChanged() {
+  const family = $('bulk-model-kind').value === 'family';
+  $('bulk-model-family-field').hidden = !family;
+  $('bulk-model-id-field').hidden = family;
+}
+$('bulk-model-kind').addEventListener('change', bulkModelKindChanged);
+$('bulk-models').addEventListener('click', () => {
+  $('bulk-models-form').reset(); bulkModelKindChanged();
+  // Offer the ids and families this page has already seen; any exact id still works.
+  const ids = [...new Set((modelRows || []).map(m => m.id))].sort();
+  $('bulk-model-options').replaceChildren(...ids.map(id => { const o = node('option', ''); o.value = id; return o; }));
+  const known = new Set(Array.from($('bulk-model-family').options || [], o => o.value));
+  for (const fam of new Set((modelRows || []).map(m => m.family))) {
+    if (fam && !known.has(fam)) { const o = node('option', familyName(fam)); o.value = fam; $('bulk-model-family').append(o); }
+  }
+  $('bulk-models-title').textContent = `批量启停模型（${picked.size} 个账号）`;
+  $('bulk-models-dialog').showModal();
+});
+$('bulk-models-close').addEventListener('click', () => $('bulk-models-dialog').close());
+$('bulk-models-form').addEventListener('submit', guarded(async () => {
+  const enabled = $('bulk-model-action').value === 'enable';
+  const byFamily = $('bulk-model-kind').value === 'family';
+  const family = $('bulk-model-family').value;
+  const id = $('bulk-model-id').value.trim();
+  if (!byFamily && !/^[A-Za-z0-9][\w./:-]{0,180}(?:\[1m\])?$/i.test(id)) throw Error('请输入准确的模型 ID');
+  const what = byFamily ? `${familyName(family)} 系列` : id;
+  const rows = pickedRows();
+  // Close the native <dialog> first: it sits in the top layer and would cover the confirm modal.
+  $('bulk-models-dialog').close();
+  if (!enabled && !await ask({ title: `在 ${rows.length} 个账号上停用 ${what}？`, message: '停用后这些账号的 /v1/models 不再列出它，sub2api 发来的对应请求会被拒绝。', confirmLabel: '停用', tone: 'danger' })) return;
+  await runBatch(rows, { verb: enabled ? '启用模型' : '停用模型', run: async (item) => {
+    if (!byFamily) {
+      await api('model', { account: item.account, id, enabled }, item.target);
+      return { state: 'passed', message: `${id} 已${enabled ? '启用' : '停用'}` };
+    }
+    try {
+      const r = await api('models/family', { account: item.account, family, enabled }, item.target);
+      return { state: 'passed', message: `${r.changed} 个 ${familyName(family)} 模型已${enabled ? '启用' : '停用'}` };
+    } catch (err) {
+      if (/没有这个系列/.test(err.message)) return { state: 'partial', message: '这个账号没有该系列，已跳过' };
+      throw err;
+    }
+  } });
+  if (view === 'models') await models().catch(() => {});
+}));
+$('bulk-form').addEventListener('submit', guarded(async () => {
+  // Empty / "不修改" fields are left out, so each account keeps its own value for them.
+  const data = {};
+  const num = (id) => $(id).value === '' ? undefined : Number($(id).value);
+  if (num('bulk-max') !== undefined) data.max_concurrency = num('bulk-max');
+  if (num('bulk-kimi') !== undefined) data.kimi_max_concurrency = num('bulk-kimi');
+  for (const [id, key] of [['bulk-kimi-effort', 'kimi_default_effort'], ['bulk-gpt-effort', 'gpt_default_effort'], ['bulk-fallback', 'model_fallback']]) {
+    if ($(id).value !== 'keep') data[key] = $(id).value;
+  }
+  if (!Object.keys(data).length) throw Error('没有要修改的项');
+  $('bulk-dialog').close();
+  await runBatch(pickedRows(), { verb: '保存设置', run: async (item) => {
+    const r = await api('settings', { account: item.account, ...data }, item.target);
+    return { state: r.sub2api_concurrency && r.sub2api_concurrency.applied === false ? 'partial' : 'passed',
+      message: `并发 ${r.max_concurrency}（Kimi ${r.kimi_max_concurrency}）${r.sub2api_concurrency && r.sub2api_concurrency.applied === false ? '，sub2api 并发未同步' : ''}` };
+  } });
+}));
 for (const id of ['account-search','account-filter','account-sort']) $(id).addEventListener(id==='account-search'?'input':'change',renderFleet);
 $('clear-account-search').addEventListener('click', () => {
   $('account-search').value=''; $('account-filter').value='all'; $('account-sort').value='default'; renderFleet();

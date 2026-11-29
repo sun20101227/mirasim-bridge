@@ -28,20 +28,20 @@
   --pal-black:#000000;
 
   /* Tier 2 — system semantics (what components consume) */
-  --bg:#f4f4fa;--surface:#ffffff;--surface-2:#f7f7fc;
-  --text:#1f1e3a;--muted:#66647f;--faint:#63617c;
-  --line:#e5e4f0;--line-strong:#d2d0e4;
-  --accent:#4f46c9;--accent-hover:#3f38ad;--accent-soft:#ecebfb;--on-accent:#ffffff;
-  --ok:#1b7350;--ok-soft:#e4f4ea;
-  --warn:#855500;--warn-soft:#fdf2dc;
-  --bad:#b23b2e;--bad-soft:#fdecea;
-  --info:#2d5f9a;--info-soft:#e7eef8;
-  --side:#12102a;--side-text:#b6b3d6;--side-strong:#f4f3ff;--side-active:#24214a;
-  --overlay:#12102ab3;
+  --bg:#f5f5f3;--surface:#ffffff;--surface-2:#f9f9f7;
+  --text:#1d1d1f;--muted:#5b5e66;--faint:#5b5e66;
+  --line:#e5e5e1;--line-strong:#cdcdc7;
+  --accent:#1d5bc4;--accent-hover:#164a9f;--accent-soft:#e9f0fb;--on-accent:#ffffff;
+  --ok:#17703f;--ok-soft:#e7f3eb;
+  --warn:#845400;--warn-soft:#fbf1dd;
+  --bad:#b3261e;--bad-soft:#fcece9;
+  --info:#2b5c94;--info-soft:#e9eef6;
+  --side:#fbfbfa;--side-text:#4d5058;--side-strong:#1d1d1f;--side-active:#ececea;
+  --overlay:#1d1d1f99;
   --focus-ring:var(--accent);
-  --focus-ring-side:var(--side-strong);
-  --shadow:0 1px 2px #1a184010,0 4px 16px #1a184008;
-  --shadow-lg:0 24px 80px #12102a33;
+  --focus-ring-side:var(--accent);
+  --shadow:0 1px 2px #0000000a;
+  --shadow-lg:0 16px 48px #00000024;
   color-scheme:light;
 
   /* Tier 3 — component tokens (button height, card padding, radius, motion) */
@@ -53,7 +53,7 @@
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.5rem;--radius-md:0.75rem;--radius-lg:1rem;--radius-pill:999rem;
+  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
   --radius:var(--radius-md);
   --tap-min:44px;--tap-min-compact:32px;
   --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
@@ -87,20 +87,20 @@
   --pal-black:#000000;
 
   /* Tier 2 — system semantics (what components consume) */
-  --bg:#f4f4fa;--surface:#ffffff;--surface-2:#f7f7fc;
-  --text:#1f1e3a;--muted:#66647f;--faint:#63617c;
-  --line:#e5e4f0;--line-strong:#d2d0e4;
-  --accent:#4f46c9;--accent-hover:#3f38ad;--accent-soft:#ecebfb;--on-accent:#ffffff;
-  --ok:#1b7350;--ok-soft:#e4f4ea;
-  --warn:#855500;--warn-soft:#fdf2dc;
-  --bad:#b23b2e;--bad-soft:#fdecea;
-  --info:#2d5f9a;--info-soft:#e7eef8;
-  --side:#12102a;--side-text:#b6b3d6;--side-strong:#f4f3ff;--side-active:#24214a;
-  --overlay:#12102ab3;
+  --bg:#f5f5f3;--surface:#ffffff;--surface-2:#f9f9f7;
+  --text:#1d1d1f;--muted:#5b5e66;--faint:#5b5e66;
+  --line:#e5e5e1;--line-strong:#cdcdc7;
+  --accent:#1d5bc4;--accent-hover:#164a9f;--accent-soft:#e9f0fb;--on-accent:#ffffff;
+  --ok:#17703f;--ok-soft:#e7f3eb;
+  --warn:#845400;--warn-soft:#fbf1dd;
+  --bad:#b3261e;--bad-soft:#fcece9;
+  --info:#2b5c94;--info-soft:#e9eef6;
+  --side:#fbfbfa;--side-text:#4d5058;--side-strong:#1d1d1f;--side-active:#ececea;
+  --overlay:#1d1d1f99;
   --focus-ring:var(--accent);
-  --focus-ring-side:var(--side-strong);
-  --shadow:0 1px 2px #1a184010,0 4px 16px #1a184008;
-  --shadow-lg:0 24px 80px #12102a33;
+  --focus-ring-side:var(--accent);
+  --shadow:0 1px 2px #0000000a;
+  --shadow-lg:0 16px 48px #00000024;
   color-scheme:light;
 
   /* Tier 3 — component tokens (button height, card padding, radius, motion) */
@@ -112,7 +112,7 @@
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.5rem;--radius-md:0.75rem;--radius-lg:1rem;--radius-pill:999rem;
+  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
   --radius:var(--radius-md);
   --tap-min:44px;--tap-min-compact:32px;
   --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
@@ -146,20 +146,20 @@
   --pal-black:#000000;
 
   /* Tier 2 — system semantics (what components consume) */
-  --bg:#0f0e22;--surface:#171631;--surface-2:#1c1b3a;
-  --text:#e6e5f4;--muted:#a6a4c6;--faint:#9d9bc0;
-  --line:#282649;--line-strong:#363460;
-  --accent:#9a90f8;--accent-hover:#a198f8;--accent-soft:#26235a;--on-accent:#0b0a1f;
-  --ok:#5cc98f;--ok-soft:#173327;
-  --warn:#e3b04e;--warn-soft:#352a12;
-  --bad:#f07f71;--bad-soft:#3a1c18;
-  --info:#7fb0ea;--info-soft:#172a40;
-  --side:#0b0a1f;--side-text:#9f9cc4;--side-strong:#f1f0ff;--side-active:#1d1b44;
-  --overlay:#000000cc;
+  --bg:#141416;--surface:#1b1b1e;--surface-2:#212125;
+  --text:#ececee;--muted:#a5a8af;--faint:#a5a8af;
+  --line:#2d2d32;--line-strong:#3d3d44;
+  --accent:#7aa7ff;--accent-hover:#98bbff;--accent-soft:#1c2a42;--on-accent:#0b1222;
+  --ok:#63c98f;--ok-soft:#15281c;
+  --warn:#e2b453;--warn-soft:#2c2412;
+  --bad:#f2948a;--bad-soft:#331b19;
+  --info:#8db4ea;--info-soft:#172437;
+  --side:#111113;--side-text:#a5a8af;--side-strong:#ececee;--side-active:#222226;
+  --overlay:#000000b3;
   --focus-ring:var(--accent);
   --focus-ring-side:var(--accent);
-  --shadow:0 1px 2px #00000066,0 4px 16px #00000040;
-  --shadow-lg:0 24px 80px #00000099;
+  --shadow:none;
+  --shadow-lg:0 16px 48px #00000080;
   color-scheme:dark;
 
   /* Tier 3 — component tokens (button height, card padding, radius, motion) */
@@ -171,7 +171,7 @@
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.5rem;--radius-md:0.75rem;--radius-lg:1rem;--radius-pill:999rem;
+  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
   --radius:var(--radius-md);
   --tap-min:44px;--tap-min-compact:32px;
   --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
@@ -206,20 +206,20 @@
     --pal-black:#000000;
 
     /* Tier 2 — system semantics (what components consume) */
-    --bg:#0f0e22;--surface:#171631;--surface-2:#1c1b3a;
-    --text:#e6e5f4;--muted:#a6a4c6;--faint:#9d9bc0;
-    --line:#282649;--line-strong:#363460;
-    --accent:#9a90f8;--accent-hover:#a198f8;--accent-soft:#26235a;--on-accent:#0b0a1f;
-    --ok:#5cc98f;--ok-soft:#173327;
-    --warn:#e3b04e;--warn-soft:#352a12;
-    --bad:#f07f71;--bad-soft:#3a1c18;
-    --info:#7fb0ea;--info-soft:#172a40;
-    --side:#0b0a1f;--side-text:#9f9cc4;--side-strong:#f1f0ff;--side-active:#1d1b44;
-    --overlay:#000000cc;
+    --bg:#141416;--surface:#1b1b1e;--surface-2:#212125;
+    --text:#ececee;--muted:#a5a8af;--faint:#a5a8af;
+    --line:#2d2d32;--line-strong:#3d3d44;
+    --accent:#7aa7ff;--accent-hover:#98bbff;--accent-soft:#1c2a42;--on-accent:#0b1222;
+    --ok:#63c98f;--ok-soft:#15281c;
+    --warn:#e2b453;--warn-soft:#2c2412;
+    --bad:#f2948a;--bad-soft:#331b19;
+    --info:#8db4ea;--info-soft:#172437;
+    --side:#111113;--side-text:#a5a8af;--side-strong:#ececee;--side-active:#222226;
+    --overlay:#000000b3;
     --focus-ring:var(--accent);
     --focus-ring-side:var(--accent);
-    --shadow:0 1px 2px #00000066,0 4px 16px #00000040;
-    --shadow-lg:0 24px 80px #00000099;
+    --shadow:none;
+    --shadow-lg:0 16px 48px #00000080;
     color-scheme:dark;
 
     /* Tier 3 — component tokens (button height, card padding, radius, motion) */
@@ -231,7 +231,7 @@
     --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
     --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
     --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-    --radius-sm:0.5rem;--radius-md:0.75rem;--radius-lg:1rem;--radius-pill:999rem;
+    --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
     --radius:var(--radius-md);
     --tap-min:44px;--tap-min-compact:32px;
     --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
@@ -255,22 +255,22 @@
 /* 更高对比度：线框更实，次级文字收敛到正文 */
 @media (prefers-contrast: more) {
   :root {
-    --line:#b9b7d2;--line-strong:#8f8da8;
-    --muted:#3a3856;--faint:#2c2a48;
+    --line:#a9a9a2;--line-strong:#7d7d76;
+    --muted:#36383e;--faint:#2a2c31;
   }
   :root[data-theme="light"] {
-    --line:#b9b7d2;--line-strong:#8f8da8;
-    --muted:#3a3856;--faint:#2c2a48;
+    --line:#a9a9a2;--line-strong:#7d7d76;
+    --muted:#36383e;--faint:#2a2c31;
   }
   :root[data-theme="dark"] {
-    --line:#4a4778;--line-strong:#6b68a0;
-    --muted:#c9c7e2;--faint:#b9b7d8;
+    --line:#4a4a52;--line-strong:#6a6a73;
+    --muted:#cfd1d6;--faint:#c2c4ca;
   }
 }
 @media (prefers-contrast: more) and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --line:#4a4778;--line-strong:#6b68a0;
-    --muted:#c9c7e2;--faint:#b9b7d8;
+    --line:#4a4a52;--line-strong:#6a6a73;
+    --muted:#cfd1d6;--faint:#c2c4ca;
   }
 }
 

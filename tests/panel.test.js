@@ -217,6 +217,12 @@ test('panel concurrency settings validate range, persist without env secrets and
   assert.equal(JSON.parse(fs.readFileSync(cfg._config_path)).forward.replay_buffer_mb, 32, 'older clients preserve the configured limit');
   await assert.rejects(panel.call('settings', { max_concurrency: 4, kimi_max_concurrency: 2, gpt_default_effort: 'invalid' }), /GPT/);
   assert.equal((await panel.call('settings', { max_concurrency: 4, kimi_max_concurrency: 2, gpt_default_effort: '' })).gpt_default_effort, '');
+  // Batch edits send only the fields being changed; everything else keeps the account's value.
+  const partial = await panel.call('settings', { model_fallback: 'forbid' });
+  assert.deepEqual([partial.max_concurrency, partial.kimi_max_concurrency, partial.model_fallback, partial.replay_buffer_mb], [4, 2, 'forbid', 32]);
+  const lowered = await panel.call('settings', { max_concurrency: 1 });
+  assert.deepEqual([lowered.max_concurrency, lowered.kimi_max_concurrency], [1, 1], 'kept Kimi limit is clamped to the new total');
+  await assert.rejects(panel.call('settings', { max_concurrency: 1, kimi_max_concurrency: 2 }), /Kimi/);
   assert.equal(JSON.parse(fs.readFileSync(cfg._config_path)).constraints.gpt_default_effort, '');
   await assert.rejects(panel.call('settings', { max_concurrency: 4, kimi_max_concurrency: 2, model_fallback: 'always' }), /替换策略/);
   assert.equal((await panel.call('settings', { max_concurrency: 4, kimi_max_concurrency: 2, model_fallback: 'forbid' })).model_fallback, 'forbid');

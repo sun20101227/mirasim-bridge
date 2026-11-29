@@ -2509,3 +2509,341 @@ dialog::backdrop,
     display: none;
   }
 }
+
+/* ==========================================================================
+   2026-11 refresh: quieter, flatter, fewer words.
+   Light sidebar with a hairline, no eyebrows or nav numbers, flat cards,
+   folding sections (<details class="fold">) for rarely used settings.
+   ========================================================================== */
+
+aside {
+  border-right: var(--border-w) solid var(--line);
+  padding: var(--space-5) var(--space-3) var(--space-4);
+}
+
+.brand {
+  font-size: var(--fs-title);
+  gap: var(--space-2);
+}
+
+.logo {
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  border: var(--border-w) solid var(--line);
+}
+
+nav {
+  margin-top: var(--space-6);
+}
+
+nav button {
+  min-height: 2.25rem;
+  justify-content: flex-start;
+}
+
+nav button.selected {
+  box-shadow: none;
+  font-weight: var(--fw-semibold);
+}
+
+.aside-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  opacity: 1;
+}
+
+.aside-bottom .theme-switch {
+  align-self: flex-start;
+}
+
+.aside-version {
+  opacity: 1;
+  color: var(--side-text);
+}
+
+main {
+  padding-top: var(--space-6);
+}
+
+header {
+  margin-bottom: var(--space-5);
+}
+
+h1 {
+  font-size: 1.375rem;
+  letter-spacing: 0;
+}
+
+h2 {
+  letter-spacing: 0;
+  font-weight: var(--fw-semibold);
+}
+
+h3 {
+  font-size: var(--fs-body);
+  font-weight: var(--fw-semibold);
+  margin: 0 0 var(--space-1);
+}
+
+#auto-refresh-state,
+#refreshed {
+  font-size: var(--fs-meta);
+  color: var(--faint);
+}
+
+.badge {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: var(--border-w) solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.card {
+  box-shadow: none;
+  border-radius: var(--radius-md);
+  padding: var(--space-5);
+  margin-bottom: var(--space-4);
+}
+
+.two-col {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.stats {
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.stats article {
+  border-top: var(--border-w) solid var(--line);
+}
+
+.stats strong {
+  font-size: 1.375rem;
+  letter-spacing: 0;
+}
+
+.section-heading {
+  margin-bottom: var(--space-3);
+}
+
+.section-heading p {
+  text-align: left;
+  font-size: var(--fs-meta);
+}
+
+.section-heading h2 {
+  margin: 0;
+}
+
+.pill {
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-sm);
+}
+
+.theme-switch {
+  border-radius: var(--radius-sm);
+}
+
+.theme-switch button {
+  border-radius: calc(var(--radius-sm) - 2px);
+  min-height: 1.75rem;
+  padding: 0 var(--space-2);
+}
+
+.theme-switch button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0 0 var(--border-w) var(--line-strong);
+}
+
+.alerts:empty {
+  display: none;
+}
+
+.alerts {
+  margin-bottom: var(--space-3);
+}
+
+/* Folding sections */
+details.fold > summary {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  min-height: var(--tap-min-compact);
+}
+
+details.fold > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.fold > summary::before {
+  content: "›";
+  display: inline-block;
+  width: 0.75rem;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+details.fold[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+details.fold > summary h2 {
+  margin: 0;
+}
+
+details.fold > summary:focus-visible {
+  outline: var(--focus-width) solid var(--focus-ring);
+  outline-offset: var(--focus-offset);
+  border-radius: var(--radius-sm);
+}
+
+details.fold[open] > summary {
+  margin-bottom: var(--space-4);
+}
+
+details.fold .sub + .sub {
+  border-top: var(--border-w) solid var(--line);
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+}
+
+.login {
+  max-width: 26rem;
+  margin: 12vh auto 0;
+}
+
+@media (max-width: 1100px) {
+  .two-col {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 700px) {
+  aside {
+    border-right: 0;
+    border-bottom: var(--border-w) solid var(--line);
+  }
+
+  .aside-bottom {
+    display: flex;
+    position: absolute;
+    top: var(--space-3);
+    right: var(--space-4);
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .aside-version {
+    display: none;
+  }
+}
+
+/* Logged out: nothing in the chrome works yet, so do not show it. */
+body:has(#login-box:not([hidden])) header .toolbar,
+body:has(#login-box:not([hidden])) nav,
+body:has(#login-box:not([hidden])) header h1 {
+  visibility: hidden;
+}
+
+/* With a handful of accounts the alert rows repeat the account list; keep only the counts. */
+#account-alerts[data-few="yes"] .account-alert,
+#account-alerts[data-few="yes"] > p {
+  display: none;
+}
+
+/* The page title already names the view; the in-page h2 stays for screen readers only. */
+section[data-section] > .section-heading h2#h-accounts,
+section[data-section] > .section-heading h2#h-models,
+section[data-section] > .section-heading h2#h-usage {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Programmatic focus on the title after a route change: no box for mouse users. */
+#page-title:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Key/value facts: two label/value pairs per row on wide screens. */
+#account-info,
+#connection {
+  grid-template-columns: 8rem minmax(0, 1fr) 8rem minmax(0, 1fr);
+  column-gap: var(--space-4);
+}
+
+#account-info > dt,
+#account-info > dd,
+#connection > dt,
+#connection > dd {
+  padding: var(--space-2) 0;
+}
+
+#account-info > :nth-last-child(-n + 4),
+#connection > :nth-last-child(-n + 4) {
+  border-bottom: 0;
+}
+
+@media (max-width: 1000px) {
+  #account-info,
+  #connection {
+    grid-template-columns: 8rem minmax(0, 1fr);
+  }
+}
+
+/* Side-by-side cards keep their own height; an empty card should not stretch to match its neighbour. */
+.two-col {
+  align-items: start;
+}
+
+/* Bulk management: a checkbox beside each account row, one action bar for the selection. */
+.bulk-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
+  border: var(--border-w) solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.bulk-bar .row {
+  margin-left: auto;
+}
+
+.fleet-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.fleet-pick {
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0 var(--space-1);
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+#bulk-dialog {
+  max-width: 32rem;
+}
+
+/* The in-page confirm box is fixed with inset:0; without a content height it stretched to the full viewport. */
+.dialog {
+  height: fit-content;
+}
