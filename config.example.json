@@ -54,6 +54,7 @@
     "replay_buffer_mb": 64,
     "max_concurrency": 2,
     "kimi_max_concurrency": 1,
+    "queue_wait_ms": 2000,
     "log_failures": false,
     "failure_log": "requests.log",
     "upstream_headers_timeout_ms": 60000,

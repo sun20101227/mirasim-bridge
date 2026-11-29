@@ -92,6 +92,7 @@ node mirasim-bridge.js serve
 | `sub2api.manage_existing_groups` | 默认 false，保留后台修改的既有账号分组；新账号仍使用 group_ids |
 | `sub2api.concurrency` / `forward.max_concurrency` | 均默认 2。注册到 sub2api 时用两者与 `local_only` 闸门的**较小值**（`upstreamConcurrency()`），所以调高其中一个不会让 sub2api 发出超过本地上限的请求；后台保存并发后也会把该值同步回 sub2api 账号 |
 | `forward.kimi_max_concurrency` | 默认 1，每个 worker 的 Kimi 并发上限 |
+| `forward.queue_wait_ms` | 默认 2000。并发满时新请求最多排队这么久等名额，名额按到达顺序交接；等不到仍回 503 让 sub2api 换号。`0` = 满了立即拒绝（旧行为） |
 | `constraints.disabled_models` | 默认空数组。可列出要禁用的模型 |
 | `constraints.translation_fallbacks` | 默认 `["adaptive-thinking", "max-tokens-8192", "remove-reasoning"]`。OpenAI→Messages 转译遇上游 `404 model_unavailable` 时依次尝试的降级步骤；`max-tokens-8192` 会截断长输出、`remove-reasoning` 会关掉推理，命中的步骤写进 `X-Mirasim-Bridge-Fallback` 响应头。`[]` 关闭降级，404 原样返回 |
 | `constraints.kimi_default_effort` | 默认 low；保留调用方显式推理配置，空字符串关闭默认注入 |
@@ -104,6 +105,7 @@ node mirasim-bridge.js serve
 | `forward.log_failures` | 默认 false；开启后记录截断的错误载荷，可能含聊天内容 |
 | `forward.failure_log` | `requests.log`，约 5 MB 时轮转成 `.1`；相对服务工作目录 |
 | `health.interval_sec` | 30 秒；定期重新验证 sub2api 侧可达性 |
+| `health.min_dwell_sec` | 默认 60 秒，暂停/恢复之间的最短间隔。账号在恢复后 10 分钟内又被暂停，算一次“反复”，下次恢复前要保持健康的时间翻倍（最长 30 分钟）；连续健康 30 分钟后清零。暂停本身不受影响 |
 | `local_only.enabled` | 默认 false。单账号自用形态：把本地并发、后台轮询和空闲探测收窄到「一台机器一个账号」的样子。见下方说明 |
 | `local_only.single_concurrency` | 默认 true；开启后同一账号同一时刻只放行一个推理请求，`/__status` 与账号摘要同时报告配置值和实际生效值 |
 | `local_only.idle_probe` / `idle_liveness_sec` | 默认 true / 1800 秒；空闲期不再每 tick 探测，只有超过该时长没有任何上游交互时才发一次存活探测。已知不健康时不静默 |

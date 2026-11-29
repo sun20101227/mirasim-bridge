@@ -139,6 +139,9 @@ const DEFAULT_CONFIG = {
     upstream_headers_timeout_ms: 60000,
     upstream_idle_timeout_ms: 300000,
     kimi_max_concurrency: 1,
+    // 并发满了先短暂排队：一个请求刚结束、下一个就到时不必立刻 503 让 sub2api 换号。
+    // 等不到名额仍回 503（sub2api 照常换号）。0 = 旧行为，满了立即拒绝。
+    queue_wait_ms: 2000,
   },
   // 上游报错后的本地退避/冷却。默认关闭（enabled=false），避免把可恢复账号长时间锁在本地冷却里；
   // 需要本地退避防错误风暴时可显式开启 enabled=true。
@@ -337,6 +340,7 @@ function validateConfig(cfg) {
   for (const [name, value, max] of positive) {
     if (!Number.isInteger(value) || value <= 0 || value > max) throw new Error(`配置 ${name} 必须是 1..${max} 的整数`);
   }
+  if (!Number.isInteger(cfg.forward.queue_wait_ms) || cfg.forward.queue_wait_ms < 0 || cfg.forward.queue_wait_ms > 30000) throw new Error('forward.queue_wait_ms 必须是 0..30000 的整数');
   if (typeof cfg.backoff.enabled !== 'boolean') throw new Error('backoff.enabled 必须是布尔值');
   for (const value of [cfg.health.min_dwell_sec, cfg.backoff.on_429_sec, cfg.backoff.on_529_sec, cfg.backoff.max_sec]) {
     if (!Number.isFinite(value) || value < 0) throw new Error('退避/驻留时间必须是非负数');
@@ -2329,6 +2333,10 @@ function accountSummary(acct) {
  * 原子性：前 3 步全成功才置 desired='on'。任一步失败保持 'unknown' 下轮整体重试——
  * 否则会出现「temp 清了但 schedulable 没置回」而 desired 已乐观置 on，账号静默死在池外。
  */
+const FLAP_WINDOW_MS = 10 * 60 * 1000;    // PAUSE within this long after a RESUME counts as a flap
+const FLAP_FORGIVE_MS = 30 * 60 * 1000;   // this long healthy and 'on' resets the flap count
+const FLAP_MAX_DWELL_MS = 30 * 60 * 1000; // longest a flapping account waits before RESUME
+
 class ScheduleState {
   constructor(cfg, accountId, label = '') {
     this.cfg = cfg;
@@ -2341,6 +2349,18 @@ class ScheduleState {
     this.resumeFailures = 0;
     this.nextResumeAt = 0;
     this.operations = Promise.resolve();
+    // Flap damping: a PAUSE soon after a RESUME means the account is not really
+    // healthy. Each such flap doubles how long it must stay healthy before the next
+    // RESUME (capped); pausing itself is never delayed.
+    this.flaps = 0;
+    this.lastResumeAt = 0;
+    this.holdLogged = false;
+  }
+
+  /** How long the account must stay put before a RESUME, given recent flapping. */
+  resumeDwellMs() {
+    const base = this.cfg.health.min_dwell_sec * 1000;
+    return Math.min(base * 2 ** this.flaps, Math.max(base, FLAP_MAX_DWELL_MS));
   }
 
   _prefix() {
@@ -2348,8 +2368,9 @@ class ScheduleState {
     return this.accountId ? `[id=${this.accountId}] ` : '';
   }
 
-  _dwellOk() {
-    return Date.now() - this.lastTransitionAt >= this.cfg.health.min_dwell_sec * 1000;
+  _dwellOk(forResume = false) {
+    const need = forResume ? this.resumeDwellMs() : this.cfg.health.min_dwell_sec * 1000;
+    return Date.now() - this.lastTransitionAt >= need;
   }
 
   pause(reason) {
@@ -2368,8 +2389,12 @@ class ScheduleState {
     if (!this.accountId) return false;
     try {
       await s2.setSchedulable(this.cfg, this.accountId, false);
+      if (this.desired === 'on' && this.lastResumeAt && Date.now() - this.lastResumeAt < FLAP_WINDOW_MS) {
+        this.flaps = Math.min(this.flaps + 1, 6);
+      }
       this.desired = 'off';
       this.lastTransitionAt = Date.now();
+      this.holdLogged = false;
       log(`${this._prefix()}sub2api PAUSE 成功（${reason}）`);
       return true;
     } catch (err) {
@@ -2404,6 +2429,7 @@ class ScheduleState {
     }
     this.desired = 'on';
     this.lastTransitionAt = Date.now();
+    this.lastResumeAt = this.lastTransitionAt;
     this.resumeFailures = 0;
     this.nextResumeAt = 0;
     log(`${this._prefix()}sub2api RESUME 成功（${reason}）`);
@@ -2415,10 +2441,15 @@ class ScheduleState {
     if (healthy) {
       this.successCount++;
       this.failCount = 0;
-      if (this.successCount >= this.cfg.health.success_threshold
-          && this.desired !== 'on'
-      && (this.desired === 'unknown' || this._dwellOk())) {
-        await this.resume(`连续 ${this.successCount} 次探测健康`);
+      // A long healthy stretch forgives earlier flapping.
+      if (this.desired === 'on' && this.flaps && Date.now() - this.lastResumeAt >= FLAP_FORGIVE_MS) this.flaps = 0;
+      if (this.successCount >= this.cfg.health.success_threshold && this.desired !== 'on') {
+        if (this.desired === 'unknown' || this._dwellOk(true)) {
+          await this.resume(`连续 ${this.successCount} 次探测健康`);
+        } else if (this.flaps && !this.holdLogged) {
+          this.holdLogged = true;
+          log(`${this._prefix()}最近反复暂停/恢复 ${this.flaps} 次，健康满 ${Math.round(this.resumeDwellMs() / 1000)}s 后再恢复`);
+        }
       }
     } else {
       this.failCount++;
@@ -2493,12 +2524,23 @@ function secretMatches(given, expected) {
  * 原因见 DESIGN.md §2.4：sub2api 收到 401/403 会把账号打成 error 态（永久禁用，
  * 要 clear-error 才能救），而 5xx 落在它的 switch 之外，账号状态不受影响。
  */
+/**
+ * Local error bodies speak the caller's protocol. OpenAI clients (chat/completions,
+ * responses — dsh, Codex) read {error:{message,type,code,param}}; Anthropic clients
+ * read {type:"error",error:{...}}. A wrong shape leaves the client with only "request
+ * failed". resolveProxyRoute sets res.errorFormat once it knows the inbound route.
+ */
+function errorPayload(res, error) {
+  if (res.errorFormat === 'openai') {
+    return { error: { message: error.message, type: error.type, code: error.code ?? null, param: error.param ?? null } };
+  }
+  return { type: 'error', error: { type: error.type, message: error.message,
+    ...(error.code ? { code: error.code } : {}), ...(error.param ? { param: error.param } : {}) } };
+}
+
 function fail503(res, reason) {
   if (res.headersSent) { try { res.destroy(); } catch { /* 已断 */ } return; }
-  const body = JSON.stringify({
-    type: 'error',
-    error: { type: 'api_error', message: `mirasim-bridge: ${reason}` },
-  });
+  const body = JSON.stringify(errorPayload(res, { type: 'api_error', message: `mirasim-bridge: ${reason}` }));
   res.writeHead(503, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
   res.end(body);
 }
@@ -2542,14 +2584,6 @@ function createBridgeServer(cfg, ctx, secret, maxConc) {
     }
     const { cfg: acfg, ctx: actx } = acct;
 
-    // --- 并发闸门 --- 读当前配置：网页后台可在运行中调整上限
-    const limit = effectiveConcurrency(acfg);
-    agent.maxSockets = Math.max(agent.maxSockets, 4, limit * 2);
-    if (actx.inflight >= limit) {
-      actx.counters.rejected++;
-      return fail503(res, `over concurrency limit (${limit})`);
-    }
-
     // --- 退避期 ---
     if (Date.now() < actx.backoffUntil) {
       actx.counters.rejected++;
@@ -2557,7 +2591,15 @@ function createBridgeServer(cfg, ctx, secret, maxConc) {
       return fail503(res, `backing off for ${left}s after upstream rate limit`);
     }
 
-    actx.inflight++;
+    // --- 并发闸门 --- 读当前配置：网页后台可在运行中调整上限
+    const limit = effectiveConcurrency(acfg);
+    agent.maxSockets = Math.max(agent.maxSockets, 4, limit * 2);
+    if (actx.inflight < limit) actx.inflight++;
+    else if (!(await waitForSlot(actx, acfg.forward.queue_wait_ms, req))) {
+      actx.counters.rejected++;
+      return fail503(res, `over concurrency limit (${limit})`);
+    }
+    // From here this request holds one slot (taken above or handed over by releaseSlot).
     try {
       // Each account owns its limit; panel changes apply to the next request.
       await handleProxy(req, res, acfg, actx, agent, acfg.forward.replay_buffer_mb * 1024 * 1024);
@@ -2566,7 +2608,7 @@ function createBridgeServer(cfg, ctx, secret, maxConc) {
       bumpHistory(actx, 'err');
       fail503(res, `forward failed: ${err.message}`);
     } finally {
-      actx.inflight--;
+      releaseSlot(actx, acfg);
     }
   });
 
@@ -2578,6 +2620,42 @@ function createBridgeServer(cfg, ctx, secret, maxConc) {
   server.on('connection', (s) => s.setNoDelay(true));
   server.on('close', () => { agent.destroy(); ctx.panel?.close(); });
   return server;
+}
+
+/**
+ * Wait up to waitMs for a concurrency slot. A freed slot is handed straight to the
+ * oldest waiter (inflight is not decremented in between), so a new arrival can never
+ * jump the queue or push inflight past the limit. Resolves false on timeout or when
+ * the client goes away while waiting.
+ */
+function waitForSlot(ctx, waitMs, req) {
+  if (!(waitMs > 0)) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const waiters = ctx.slotWaiters || (ctx.slotWaiters = []);
+    let settled = false;
+    const settle = (granted) => {
+      if (settled) return false;
+      settled = true; clearTimeout(timer); req.removeListener('close', gone);
+      const i = waiters.indexOf(grant); if (i >= 0) waiters.splice(i, 1);
+      resolve(granted);
+      return true;
+    };
+    const grant = () => settle(true);
+    const gone = () => settle(false);
+    const timer = setTimeout(() => settle(false), waitMs);
+    timer.unref?.();
+    req.once('close', gone);
+    waiters.push(grant);
+  });
+}
+
+/** Give the slot to the next waiter, or free it. A lowered limit drains instead of handing over. */
+function releaseSlot(ctx, cfg) {
+  const waiters = ctx.slotWaiters;
+  while (waiters?.length && ctx.inflight <= effectiveConcurrency(cfg)) {
+    if (waiters.shift()()) return;   // handed over: inflight unchanged
+  }
+  ctx.inflight--;
 }
 
 function handleInternal(req, res, cfg, ctx) {
@@ -2671,8 +2749,8 @@ function readBody(req, limit) {
 }
 
 /** 发一次上游请求；Promise 在拿到响应头时 resolve（消费/丢弃响应流是调用方的事） */
-function requestUpstream(target, agent, { method, path: p, headers, body, signal, headersTimeout = 60000, idleTimeout = 300000 }) {
-  if (target.relay) return target.relay.request({ method, path: p, headers, body, signal, headersTimeout, idleTimeout });
+function requestUpstream(target, agent, { method, path: p, headers, body, signal, model, headersTimeout = 60000, idleTimeout = 300000 }) {
+  if (target.relay) return target.relay.request({ method, path: p, headers, body, signal, model, headersTimeout, idleTimeout });
   return new Promise((resolve, reject) => {
     const up = http.request(
       // basePath：新版 Mirasim 的反代藏在随机路径前缀下，必须拼上
@@ -2840,24 +2918,26 @@ async function handleSpaceProxy(req, res, cfg, ctx, gateway) {
     return res.end(payload);
   }
 
+  // Local rejections count as errors in the trend, the same as on the relay path.
+  const reject = (error, status = 400) => { ctx.counters.err++; bumpHistory(ctx, 'err'); return failRequest(res, error, status); };
   if (!(method === 'POST' && pathname === '/v1/messages')) {
-    return fail400(res, { message: 'backend=space 仅支持 POST /v1/messages、/v1/messages/count_tokens 与 GET /v1/models、/v1/limits' });
+    return reject({ message: 'backend=space 仅支持 POST /v1/messages、/v1/messages/count_tokens 与 GET /v1/models、/v1/limits' });
   }
 
   const { body, overflow } = await readBody(req, cfg.forward.replay_buffer_mb * 1024 * 1024);
-  if (overflow) return fail400(res, { message: '请求体超过 forward.replay_buffer_mb 限制' });
+  if (overflow) return reject({ code: 'request_too_large', message: '请求体超过 forward.replay_buffer_mb 限制' }, 413);
 
   let parsed;
   try { parsed = JSON.parse(body.toString('utf8')); }
-  catch { return fail400(res, { message: '请求体必须是 JSON 对象' }); }
-  if (!isPlainObject(parsed)) return fail400(res, { message: '请求体必须是 JSON 对象' });
+  catch { return reject({ message: '请求体必须是 JSON 对象' }); }
+  if (!isPlainObject(parsed)) return reject({ message: '请求体必须是 JSON 对象' });
 
   let prompt, notes;
   try { ({ prompt, notes } = spaceMessages.toPrompt(parsed)); }
-  catch (err) { return failRequest(res, { message: err.message }, err.status || 400); }
+  catch (err) { return reject({ message: err.message }, err.status || 400); }
 
   const requested = typeof parsed.model === 'string' ? parsed.model : '';
-  if (!isModelAllowed(requested, cfg)) return fail400(res, { message: '模型 ' + requested + ' 不在本账号允许的范围内' });
+  if (!isModelAllowed(requested, cfg)) return reject({ message: '模型 ' + requested + ' 不在本账号允许的范围内' });
 
   const controller = new AbortController();
   res.once('close', () => controller.abort());
@@ -3026,15 +3106,12 @@ function fail400(res, error) {
 }
 
 function failRequest(res, error, status) {
-  const body = JSON.stringify({
-    type: 'error',
-    error: {
-      type: error.type || 'invalid_request_error',
-      message: `mirasim-bridge: ${error.message}`,
-      ...(error.code ? { code: error.code } : {}),
-      ...(error.param ? { param: error.param } : {}),
-    },
-  });
+  if (res.headersSent) { try { res.destroy(); } catch { /* 已断 */ } return; }
+  const body = JSON.stringify(errorPayload(res, {
+    type: error.type || 'invalid_request_error',
+    message: `mirasim-bridge: ${error.message}`,
+    code: error.code, param: error.param,
+  }));
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
   res.end(body);
 }
@@ -3091,7 +3168,7 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     if (target.space) return handleSpaceProxy(req, res, cfg, ctx, target.space);
     st.target = target;
 
-    const { body, overflow } = await readBody(req, replayLimit);
+    let { body, overflow } = await readBody(req, replayLimit);
     if (overflow) {
       st.countErr();
       return failRequest(res, {
@@ -3101,12 +3178,16 @@ async function handleProxy(req, res, cfg, ctx, agent, replayLimit) {
     }
     if (resolveProxyRoute(st)) return;
     if (prepareProxyBody(st, body)) return;
+    // The raw upload is no longer needed once it has been parsed into cleanBody;
+    // retries re-serialize cleanBody, so keep at most one copy of a large body.
+    body = null;
     if (acquireKimiSlot(st)) return;
     st.headers = buildUpstreamHeaders(st);
 
     try {
       st.upRes = await sendUpstream(st, st.outBody);
       st.ttfbMs = Date.now() - st.startedAt;
+      if (st.cleanBody) st.outBody = null;   // retries rebuild from cleanBody
     } catch (err) {
       invalidateTarget();
       st.countErr();
@@ -3154,6 +3235,7 @@ function resolveProxyRoute(st) {
   // Mirasim's native /v1/messages wire and translate the response back.
   const isChatCompletions = wirePath === '/v1/chat/completions';
   Object.assign(st, { pathname, upstreamPath, wirePath, isResponses, isChatCompletions });
+  if (isResponses || isChatCompletions) res.errorFormat = 'openai';
   if (target.relay) {
     const control = ['/v1/models', '/v1/limits', '/v1/model-roster'].includes(wirePath);
     // Space credit lives outside /v1: /v2/machines[/<node>][/credit] and /v2/machines/member-seats.
@@ -3199,6 +3281,11 @@ function prepareProxyBody(st, body) {
 
   if (target.relay && (st.isChatCompletions || (st.isResponses && !st.wirePath.endsWith('/compact')))) {
     const original = parse();
+    // Chat Completions is otherwise forwarded verbatim; malformed JSON must not cost an upstream turn.
+    if (st.isChatCompletions && !isPlainObject(original)) {
+      fail400(res, { message: '请求体必须是 JSON 对象' });
+      return true;
+    }
     if (isPlainObject(original) && needsMessagesWire(original.model)) {
       try {
         const translated = st.isChatCompletions ? chatCompletionsToMessages(original) : responsesToMessages(original);
@@ -3324,7 +3411,7 @@ function sendUpstream(st, bodyBuf) {
   const h = { ...st.headers };
   if (bodyBuf) h['content-length'] = bodyBuf.length;
   return requestUpstream(st.target, st.agent, {
-    method: st.req.method, path: st.upstreamPath, headers: h, body: bodyBuf,
+    method: st.req.method, path: st.upstreamPath, headers: h, body: bodyBuf, model: st.cleanBody?.model,
     signal: st.controller.signal,
     headersTimeout: cfg.forward.upstream_headers_timeout_ms,
     idleTimeout: cfg.forward.upstream_idle_timeout_ms,
@@ -3842,7 +3929,10 @@ async function finishProxyRequest(st) {
       context_management: Boolean(cleanBody.context_management), previous_response: Boolean(cleanBody.previous_response_id),
       reasoning_tokens: usage.snapshot().reasoning_tokens,
     };
-    await usageStoreFor(cfg, ctx).record({ model: cleanBody.model, served_model: usage.served, protocol: usage.protocol,
+    // Not awaited: the response is already delivered, and holding the concurrency
+    // slot until the serialized disk write finished turned a busy disk into
+    // "over concurrency limit" 503s. record() never rejects.
+    usageStoreFor(cfg, ctx).record({ model: cleanBody.model, served_model: usage.served, protocol: usage.protocol,
       ok: outcome === 'ok', status: res.headersSent ? res.statusCode : null, elapsed_ms: Date.now() - startedAt, attempts, ...usage.snapshot() });
   }
   if (outcome) {
