@@ -1,280 +1,346 @@
 /* ==========================================================================
-   Mirasim 控制台 — 设计令牌
-   三层结构：
-     Tier 1  参考色板   —— 原始颜色值，组件永远不直接使用
-     Tier 2  系统语义   —— 组件真正消费的变量
-     Tier 3  组件令牌   —— 字号 / 间距 / 圆角 / 触控 / 动效
+   Mirasim 控制台 — Raycast / macOS Sequoia 光学精工设计令牌
+   三层架构：
+     Tier 1  参考色板   —— 深空冷灰与克制冰蓝原色，组件不直接消费
+     Tier 2  光学语义   —— 实底数据面（Layer 1）与高折射玻璃浮层（Layer 2）严格分离
+     Tier 3  工程尺度   —— 13px 紧凑桌面字阶、等宽数字、弹簧微交互与间距体系
 
-   主题块共四份，令牌集合必须完全一致：
+   主题块共四份，令牌集合严格对称（通过 design-tokens.test.js 门禁）：
      :root                                默认（浅色）
-     :root[data-theme="light"]            显式浅色（覆盖系统深色偏好）
+     :root[data-theme="light"]            显式浅色
      :root[data-theme="dark"]             显式深色
      @media (prefers-color-scheme: dark)  系统深色（未显式指定浅色时）
    ========================================================================== */
 
 /* -------------------------------------------------------------- 浅色默认 */
 :root {
-  /* Tier 1 — reference palette (raw values, never used by components directly) */
-  --pal-neutral-0:#ffffff;--pal-neutral-50:#f7f7fc;--pal-neutral-100:#f4f4fa;
-  --pal-neutral-200:#e5e4f0;--pal-neutral-300:#d2d0e4;
-  --pal-neutral-500:#66647f;--pal-neutral-600:#63617c;--pal-neutral-900:#1f1e3a;
-  --pal-brand-50:#ecebfb;--pal-brand-500:#4f46c9;--pal-brand-700:#3f38ad;
-  --pal-green-50:#e4f4ea;--pal-green-700:#1b7350;
-  --pal-amber-50:#fdf2dc;--pal-amber-700:#855500;
-  --pal-red-50:#fdecea;--pal-red-700:#b23b2e;
-  --pal-blue-50:#e7eef8;--pal-blue-700:#2d5f9a;
-  --pal-night-950:#12102a;--pal-night-800:#24214a;
-  --pal-night-300:#b6b3d6;--pal-night-50:#f4f3ff;
-  --pal-black:#000000;
+  /* Tier 1 — Cool Titanium Slate & Sequoia Ice-Blue */
+  --pal-slate-0:#ffffff;--pal-slate-50:#f4f6f9;--pal-slate-100:#eef2f7;
+  --pal-slate-150:#e6ebf2;--pal-slate-200:#d8e0eb;--pal-slate-300:#bcc7d8;
+  --pal-slate-500:#4e596e;--pal-slate-600:#434d60;--pal-slate-900:#0d121c;
+  --pal-ice-50:#e6f0fa;--pal-ice-500:#0b5cab;--pal-ice-700:#08498a;
+  --pal-emerald-50:#e5f5ec;--pal-emerald-700:#116837;
+  --pal-amber-50:#fdf2dc;--pal-amber-700:#784900;
+  --pal-coral-50:#fdeceb;--pal-coral-700:#ad2116;
+  --pal-cyan-50:#e8f1fb;--pal-cyan-700:#125293;
 
-  /* Tier 2 — system semantics (what components consume) */
-  --bg:#f5f5f3;--surface:#ffffff;--surface-2:#f9f9f7;
-  --text:#1d1d1f;--muted:#5b5e66;--faint:#5b5e66;
-  --line:#e5e5e1;--line-strong:#cdcdc7;
-  --accent:#1d5bc4;--accent-hover:#164a9f;--accent-soft:#e9f0fb;--on-accent:#ffffff;
-  --ok:#17703f;--ok-soft:#e7f3eb;
-  --warn:#845400;--warn-soft:#fbf1dd;
-  --bad:#b3261e;--bad-soft:#fcece9;
-  --info:#2b5c94;--info-soft:#e9eef6;
-  --side:#fbfbfa;--side-text:#4d5058;--side-strong:#1d1d1f;--side-active:#ececea;
-  --overlay:#1d1d1f99;
+  /* Tier 2 — Layer 0 Canvas & Layer 1 Crisp Solid Data Surfaces */
+  --bg:#f4f6f9;--surface:#ffffff;--surface-2:#eef2f7;
+  --text:#0d121c;--muted:#434d60;--faint:#4e596e;
+  --line:rgba(13,18,28,0.08);--line-strong:rgba(13,18,28,0.15);
+  --surface-rim:rgba(255,255,255,0.92);
+  --accent:#0b5cab;--accent-hover:#08498a;--accent-soft:#e6f0fa;--on-accent:#ffffff;
+  --ok:#116837;--ok-soft:#e5f5ec;
+  --warn:#784900;--warn-soft:#fdf2dc;
+  --bad:#ad2116;--bad-soft:#fdeceb;
+  --info:#125293;--info-soft:#e8f1fb;
+  --side:#ebf0f6;--side-text:#434d60;--side-strong:#0d121c;--side-active:rgba(11,92,171,0.09);
+  --terminal-bg:#0c1017;--terminal-text:#dce4f0;--terminal-border:rgba(13,18,28,0.14);
+  --terminal-muted:#8e9aaf;--terminal-warn:#f0ba52;--terminal-bad:#f79288;--terminal-info:#7ab8f5;
+  --overlay:rgba(9,12,20,0.38);
   --focus-ring:var(--accent);
   --focus-ring-side:var(--accent);
-  --shadow:0 1px 2px #0000000a;
-  --shadow-lg:0 16px 48px #00000024;
+  --shadow-xs:0 1px 2px rgba(13,18,28,0.04);
+  --shadow:0 2px 8px rgba(13,18,28,0.05),0 1px 2px rgba(13,18,28,0.03);
+  --shadow-lg:0 22px 54px rgba(13,18,28,0.16),0 4px 12px rgba(13,18,28,0.07);
+
+  /* Tier 2 — Layer 2 Liquid Glass Chrome (Topbar / Floating Island / Modals ONLY) */
+  --glass-bg:rgba(255,255,255,0.74);
+  --glass-bg-heavy:rgba(255,255,255,0.88);
+  --glass-blur:22px;
+  --glass-sat:185%;
+  --glass-rim-top:rgba(255,255,255,0.96);
+  --glass-border:rgba(13,18,28,0.09);
+  --glass-border-strong:rgba(13,18,28,0.16);
+  --glass-highlight:rgba(255,255,255,0.85);
+  --glass-specular:radial-gradient(120% 100% at 50% 0%,rgba(255,255,255,0.78),transparent 62%);
+  --glass-shadow:0 18px 44px rgba(13,18,28,0.12),0 2px 8px rgba(13,18,28,0.06);
+  --canvas-vignette:radial-gradient(64rem 28rem at 50% -6%,rgba(11,92,171,0.045),transparent 70%);
   color-scheme:light;
 
-  /* Tier 3 — component tokens (button height, card padding, radius, motion) */
-  --font-sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  --font-mono:ui-monospace,SFMono-Regular,Consolas,monospace;
-  --fs-display:1.625rem;--fs-title:1.0625rem;--fs-body:0.875rem;
-  --fs-label:0.78125rem;--fs-meta:0.75rem;--fs-micro:0.65625rem;
-  --lh-tight:1.25;--lh-body:1.6;
+  /* Tier 3 — Precision Desktop Engineering Scale */
+  --font-sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --font-mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",monospace;
+  --fs-display:1.375rem;--fs-title:0.9375rem;--fs-body:0.8125rem;
+  --fs-label:0.75rem;--fs-meta:0.75rem;--fs-micro:0.6875rem;
+  --lh-tight:1.22;--lh-body:1.5;
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
+  --radius-xs:0.25rem;--radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.6875rem;--radius-pill:999rem;
   --radius:var(--radius-md);
-  --tap-min:44px;--tap-min-compact:32px;
-  --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
-  --ease-standard:cubic-bezier(.2,0,0,1);
-  --ease-emphasized:cubic-bezier(.2,0,0,1.2);
-  --card-pad:var(--space-6);--card-pad-compact:var(--space-4);
-  --btn-height:var(--tap-min-compact);--btn-pad-x:var(--space-4);
-  --field-height:var(--tap-min);
-  --sidebar-w:14.25rem;--sidebar-w-compact:12.25rem;--content-max:90rem;
-  --page-pad-x:var(--space-8);--page-pad-y:var(--space-7);
-  --state-hover:8%;--state-focus:12%;--state-pressed:16%;
+  --tap-min:40px;--tap-min-compact:28px;
+  --motion-fast:120ms;--motion-base:180ms;--motion-slow:260ms;
+  --ease-standard:cubic-bezier(0.2,0.8,0.2,1);
+  --ease-emphasized:cubic-bezier(0.16,1,0.3,1);
+  --ease-spring:cubic-bezier(0.16,1,0.3,1);
+  --card-pad:1rem;--card-pad-compact:0.875rem;
+  --btn-height:1.875rem;--btn-pad-x:0.75rem;
+  --field-height:2rem;
+  --sidebar-w:14rem;--sidebar-w-compact:12.5rem;--topbar-h:3.125rem;--content-max:88rem;
+  --page-pad-x:1.5rem;--page-pad-y:1.25rem;
+  --state-hover:6%;--state-focus:11%;--state-pressed:15%;
   --focus-width:2px;--focus-offset:2px;
   --border-w:1px;
-  --z-sidebar:2;--z-toast:60;--z-dialog:70;
+  --z-sidebar:20;--z-header:15;--z-island:45;--z-toast:60;--z-dialog:70;
   --spin:var(--on-accent);
 }
 
 /* -------------------------------------------------------------- 显式浅色 */
 :root[data-theme="light"] {
-  /* Tier 1 — reference palette (raw values, never used by components directly) */
-  --pal-neutral-0:#ffffff;--pal-neutral-50:#f7f7fc;--pal-neutral-100:#f4f4fa;
-  --pal-neutral-200:#e5e4f0;--pal-neutral-300:#d2d0e4;
-  --pal-neutral-500:#66647f;--pal-neutral-600:#63617c;--pal-neutral-900:#1f1e3a;
-  --pal-brand-50:#ecebfb;--pal-brand-500:#4f46c9;--pal-brand-700:#3f38ad;
-  --pal-green-50:#e4f4ea;--pal-green-700:#1b7350;
-  --pal-amber-50:#fdf2dc;--pal-amber-700:#855500;
-  --pal-red-50:#fdecea;--pal-red-700:#b23b2e;
-  --pal-blue-50:#e7eef8;--pal-blue-700:#2d5f9a;
-  --pal-night-950:#12102a;--pal-night-800:#24214a;
-  --pal-night-300:#b6b3d6;--pal-night-50:#f4f3ff;
-  --pal-black:#000000;
+  --pal-slate-0:#ffffff;--pal-slate-50:#f4f6f9;--pal-slate-100:#eef2f7;
+  --pal-slate-150:#e6ebf2;--pal-slate-200:#d8e0eb;--pal-slate-300:#bcc7d8;
+  --pal-slate-500:#4e596e;--pal-slate-600:#434d60;--pal-slate-900:#0d121c;
+  --pal-ice-50:#e6f0fa;--pal-ice-500:#0b5cab;--pal-ice-700:#08498a;
+  --pal-emerald-50:#e5f5ec;--pal-emerald-700:#116837;
+  --pal-amber-50:#fdf2dc;--pal-amber-700:#784900;
+  --pal-coral-50:#fdeceb;--pal-coral-700:#ad2116;
+  --pal-cyan-50:#e8f1fb;--pal-cyan-700:#125293;
 
-  /* Tier 2 — system semantics (what components consume) */
-  --bg:#f5f5f3;--surface:#ffffff;--surface-2:#f9f9f7;
-  --text:#1d1d1f;--muted:#5b5e66;--faint:#5b5e66;
-  --line:#e5e5e1;--line-strong:#cdcdc7;
-  --accent:#1d5bc4;--accent-hover:#164a9f;--accent-soft:#e9f0fb;--on-accent:#ffffff;
-  --ok:#17703f;--ok-soft:#e7f3eb;
-  --warn:#845400;--warn-soft:#fbf1dd;
-  --bad:#b3261e;--bad-soft:#fcece9;
-  --info:#2b5c94;--info-soft:#e9eef6;
-  --side:#fbfbfa;--side-text:#4d5058;--side-strong:#1d1d1f;--side-active:#ececea;
-  --overlay:#1d1d1f99;
+  --bg:#f4f6f9;--surface:#ffffff;--surface-2:#eef2f7;
+  --text:#0d121c;--muted:#434d60;--faint:#4e596e;
+  --line:rgba(13,18,28,0.08);--line-strong:rgba(13,18,28,0.15);
+  --surface-rim:rgba(255,255,255,0.92);
+  --accent:#0b5cab;--accent-hover:#08498a;--accent-soft:#e6f0fa;--on-accent:#ffffff;
+  --ok:#116837;--ok-soft:#e5f5ec;
+  --warn:#784900;--warn-soft:#fdf2dc;
+  --bad:#ad2116;--bad-soft:#fdeceb;
+  --info:#125293;--info-soft:#e8f1fb;
+  --side:#ebf0f6;--side-text:#434d60;--side-strong:#0d121c;--side-active:rgba(11,92,171,0.09);
+  --terminal-bg:#0c1017;--terminal-text:#dce4f0;--terminal-border:rgba(13,18,28,0.14);
+  --terminal-muted:#8e9aaf;--terminal-warn:#f0ba52;--terminal-bad:#f79288;--terminal-info:#7ab8f5;
+  --overlay:rgba(9,12,20,0.38);
   --focus-ring:var(--accent);
   --focus-ring-side:var(--accent);
-  --shadow:0 1px 2px #0000000a;
-  --shadow-lg:0 16px 48px #00000024;
+  --shadow-xs:0 1px 2px rgba(13,18,28,0.04);
+  --shadow:0 2px 8px rgba(13,18,28,0.05),0 1px 2px rgba(13,18,28,0.03);
+  --shadow-lg:0 22px 54px rgba(13,18,28,0.16),0 4px 12px rgba(13,18,28,0.07);
+
+  --glass-bg:rgba(255,255,255,0.74);
+  --glass-bg-heavy:rgba(255,255,255,0.88);
+  --glass-blur:22px;
+  --glass-sat:185%;
+  --glass-rim-top:rgba(255,255,255,0.96);
+  --glass-border:rgba(13,18,28,0.09);
+  --glass-border-strong:rgba(13,18,28,0.16);
+  --glass-highlight:rgba(255,255,255,0.85);
+  --glass-specular:radial-gradient(120% 100% at 50% 0%,rgba(255,255,255,0.78),transparent 62%);
+  --glass-shadow:0 18px 44px rgba(13,18,28,0.12),0 2px 8px rgba(13,18,28,0.06);
+  --canvas-vignette:radial-gradient(64rem 28rem at 50% -6%,rgba(11,92,171,0.045),transparent 70%);
   color-scheme:light;
 
-  /* Tier 3 — component tokens (button height, card padding, radius, motion) */
-  --font-sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  --font-mono:ui-monospace,SFMono-Regular,Consolas,monospace;
-  --fs-display:1.625rem;--fs-title:1.0625rem;--fs-body:0.875rem;
-  --fs-label:0.78125rem;--fs-meta:0.75rem;--fs-micro:0.65625rem;
-  --lh-tight:1.25;--lh-body:1.6;
+  --font-sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --font-mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",monospace;
+  --fs-display:1.375rem;--fs-title:0.9375rem;--fs-body:0.8125rem;
+  --fs-label:0.75rem;--fs-meta:0.75rem;--fs-micro:0.6875rem;
+  --lh-tight:1.22;--lh-body:1.5;
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
+  --radius-xs:0.25rem;--radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.6875rem;--radius-pill:999rem;
   --radius:var(--radius-md);
-  --tap-min:44px;--tap-min-compact:32px;
-  --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
-  --ease-standard:cubic-bezier(.2,0,0,1);
-  --ease-emphasized:cubic-bezier(.2,0,0,1.2);
-  --card-pad:var(--space-6);--card-pad-compact:var(--space-4);
-  --btn-height:var(--tap-min-compact);--btn-pad-x:var(--space-4);
-  --field-height:var(--tap-min);
-  --sidebar-w:14.25rem;--sidebar-w-compact:12.25rem;--content-max:90rem;
-  --page-pad-x:var(--space-8);--page-pad-y:var(--space-7);
-  --state-hover:8%;--state-focus:12%;--state-pressed:16%;
+  --tap-min:40px;--tap-min-compact:28px;
+  --motion-fast:120ms;--motion-base:180ms;--motion-slow:260ms;
+  --ease-standard:cubic-bezier(0.2,0.8,0.2,1);
+  --ease-emphasized:cubic-bezier(0.16,1,0.3,1);
+  --ease-spring:cubic-bezier(0.16,1,0.3,1);
+  --card-pad:1rem;--card-pad-compact:0.875rem;
+  --btn-height:1.875rem;--btn-pad-x:0.75rem;
+  --field-height:2rem;
+  --sidebar-w:14rem;--sidebar-w-compact:12.5rem;--topbar-h:3.125rem;--content-max:88rem;
+  --page-pad-x:1.5rem;--page-pad-y:1.25rem;
+  --state-hover:6%;--state-focus:11%;--state-pressed:15%;
   --focus-width:2px;--focus-offset:2px;
   --border-w:1px;
-  --z-sidebar:2;--z-toast:60;--z-dialog:70;
+  --z-sidebar:20;--z-header:15;--z-island:45;--z-toast:60;--z-dialog:70;
   --spin:var(--on-accent);
 }
 
 /* -------------------------------------------------------------- 显式深色 */
 :root[data-theme="dark"] {
-  /* Tier 1 — reference palette (raw values, never used by components directly) */
-  --pal-neutral-0:#171631;--pal-neutral-50:#1c1b3a;--pal-neutral-100:#0f0e22;
-  --pal-neutral-200:#282649;--pal-neutral-300:#363460;
-  --pal-neutral-500:#a6a4c6;--pal-neutral-600:#9d9bc0;--pal-neutral-900:#e6e5f4;
-  --pal-brand-50:#26235a;--pal-brand-500:#9a90f8;--pal-brand-700:#a198f8;
-  --pal-green-50:#173327;--pal-green-700:#5cc98f;
-  --pal-amber-50:#352a12;--pal-amber-700:#e3b04e;
-  --pal-red-50:#3a1c18;--pal-red-700:#f07f71;
-  --pal-blue-50:#172a40;--pal-blue-700:#7fb0ea;
-  --pal-night-950:#0b0a1f;--pal-night-800:#1d1b44;
-  --pal-night-300:#9f9cc4;--pal-night-50:#f1f0ff;
-  --pal-black:#000000;
+  --pal-slate-0:#11151f;--pal-slate-50:#171c28;--pal-slate-100:#090b10;
+  --pal-slate-150:#1d2433;--pal-slate-200:#252d3f;--pal-slate-300:#343f56;
+  --pal-slate-500:#8e9aaf;--pal-slate-600:#9ba7ba;--pal-slate-900:#eef2f8;
+  --pal-ice-50:#102030;--pal-ice-500:#5eb0ef;--pal-ice-700:#7cc2f8;
+  --pal-emerald-50:#0e2218;--pal-emerald-700:#52d18c;
+  --pal-amber-50:#241b0c;--pal-amber-700:#f0ba52;
+  --pal-coral-50:#291413;--pal-coral-700:#f79288;
+  --pal-cyan-50:#101f31;--pal-cyan-700:#7ab8f5;
 
-  /* Tier 2 — system semantics (what components consume) */
-  --bg:#141416;--surface:#1b1b1e;--surface-2:#212125;
-  --text:#ececee;--muted:#a5a8af;--faint:#a5a8af;
-  --line:#2d2d32;--line-strong:#3d3d44;
-  --accent:#7aa7ff;--accent-hover:#98bbff;--accent-soft:#1c2a42;--on-accent:#0b1222;
-  --ok:#63c98f;--ok-soft:#15281c;
-  --warn:#e2b453;--warn-soft:#2c2412;
-  --bad:#f2948a;--bad-soft:#331b19;
-  --info:#8db4ea;--info-soft:#172437;
-  --side:#111113;--side-text:#a5a8af;--side-strong:#ececee;--side-active:#222226;
-  --overlay:#000000b3;
+  --bg:#090b10;--surface:#11151f;--surface-2:#171c28;
+  --text:#eef2f8;--muted:#9ba7ba;--faint:#8e9aaf;
+  --line:rgba(255,255,255,0.075);--line-strong:rgba(255,255,255,0.14);
+  --surface-rim:rgba(255,255,255,0.045);
+  --accent:#5eb0ef;--accent-hover:#7cc2f8;--accent-soft:#102030;--on-accent:#050e17;
+  --ok:#52d18c;--ok-soft:#0e2218;
+  --warn:#f0ba52;--warn-soft:#241b0c;
+  --bad:#f79288;--bad-soft:#291413;
+  --info:#7ab8f5;--info-soft:#101f31;
+  --side:#0c0f16;--side-text:#95a1b5;--side-strong:#eef2f8;--side-active:rgba(94,176,239,0.13);
+  --terminal-bg:#07090e;--terminal-text:#dce4f0;--terminal-border:rgba(255,255,255,0.09);
+  --terminal-muted:#8e9aaf;--terminal-warn:#f0ba52;--terminal-bad:#f79288;--terminal-info:#7ab8f5;
+  --overlay:rgba(2,4,9,0.68);
   --focus-ring:var(--accent);
   --focus-ring-side:var(--accent);
-  --shadow:none;
-  --shadow-lg:0 16px 48px #00000080;
+  --shadow-xs:0 1px 2px rgba(0,0,0,0.28);
+  --shadow:0 3px 12px rgba(0,0,0,0.34),0 1px 2px rgba(0,0,0,0.24);
+  --shadow-lg:0 26px 68px rgba(0,0,0,0.68),0 4px 14px rgba(0,0,0,0.42);
+
+  --glass-bg:rgba(15,20,30,0.72);
+  --glass-bg-heavy:rgba(18,24,36,0.86);
+  --glass-blur:22px;
+  --glass-sat:185%;
+  --glass-rim-top:rgba(255,255,255,0.15);
+  --glass-border:rgba(148,178,218,0.15);
+  --glass-border-strong:rgba(148,178,218,0.25);
+  --glass-highlight:rgba(255,255,255,0.06);
+  --glass-specular:radial-gradient(120% 100% at 50% 0%,rgba(124,194,248,0.12),transparent 62%);
+  --glass-shadow:0 22px 54px rgba(0,0,0,0.58),0 4px 12px rgba(0,0,0,0.36);
+  --canvas-vignette:radial-gradient(64rem 28rem at 50% -6%,rgba(94,176,239,0.055),transparent 70%);
   color-scheme:dark;
 
-  /* Tier 3 — component tokens (button height, card padding, radius, motion) */
-  --font-sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  --font-mono:ui-monospace,SFMono-Regular,Consolas,monospace;
-  --fs-display:1.625rem;--fs-title:1.0625rem;--fs-body:0.875rem;
-  --fs-label:0.78125rem;--fs-meta:0.75rem;--fs-micro:0.65625rem;
-  --lh-tight:1.25;--lh-body:1.6;
+  --font-sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  --font-mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",monospace;
+  --fs-display:1.375rem;--fs-title:0.9375rem;--fs-body:0.8125rem;
+  --fs-label:0.75rem;--fs-meta:0.75rem;--fs-micro:0.6875rem;
+  --lh-tight:1.22;--lh-body:1.5;
   --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
   --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
   --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-  --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
+  --radius-xs:0.25rem;--radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.6875rem;--radius-pill:999rem;
   --radius:var(--radius-md);
-  --tap-min:44px;--tap-min-compact:32px;
-  --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
-  --ease-standard:cubic-bezier(.2,0,0,1);
-  --ease-emphasized:cubic-bezier(.2,0,0,1.2);
-  --card-pad:var(--space-6);--card-pad-compact:var(--space-4);
-  --btn-height:var(--tap-min-compact);--btn-pad-x:var(--space-4);
-  --field-height:var(--tap-min);
-  --sidebar-w:14.25rem;--sidebar-w-compact:12.25rem;--content-max:90rem;
-  --page-pad-x:var(--space-8);--page-pad-y:var(--space-7);
-  --state-hover:8%;--state-focus:12%;--state-pressed:16%;
+  --tap-min:40px;--tap-min-compact:28px;
+  --motion-fast:120ms;--motion-base:180ms;--motion-slow:260ms;
+  --ease-standard:cubic-bezier(0.2,0.8,0.2,1);
+  --ease-emphasized:cubic-bezier(0.16,1,0.3,1);
+  --ease-spring:cubic-bezier(0.16,1,0.3,1);
+  --card-pad:1rem;--card-pad-compact:0.875rem;
+  --btn-height:1.875rem;--btn-pad-x:0.75rem;
+  --field-height:2rem;
+  --sidebar-w:14rem;--sidebar-w-compact:12.5rem;--topbar-h:3.125rem;--content-max:88rem;
+  --page-pad-x:1.5rem;--page-pad-y:1.25rem;
+  --state-hover:6%;--state-focus:11%;--state-pressed:15%;
   --focus-width:2px;--focus-offset:2px;
   --border-w:1px;
-  --z-sidebar:2;--z-toast:60;--z-dialog:70;
+  --z-sidebar:20;--z-header:15;--z-island:45;--z-toast:60;--z-dialog:70;
   --spin:var(--on-accent);
 }
 
 /* ------------------------------------------------- 系统深色（未强制浅色） */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    /* Tier 1 — reference palette (raw values, never used by components directly) */
-    --pal-neutral-0:#171631;--pal-neutral-50:#1c1b3a;--pal-neutral-100:#0f0e22;
-    --pal-neutral-200:#282649;--pal-neutral-300:#363460;
-    --pal-neutral-500:#a6a4c6;--pal-neutral-600:#9d9bc0;--pal-neutral-900:#e6e5f4;
-    --pal-brand-50:#26235a;--pal-brand-500:#9a90f8;--pal-brand-700:#a198f8;
-    --pal-green-50:#173327;--pal-green-700:#5cc98f;
-    --pal-amber-50:#352a12;--pal-amber-700:#e3b04e;
-    --pal-red-50:#3a1c18;--pal-red-700:#f07f71;
-    --pal-blue-50:#172a40;--pal-blue-700:#7fb0ea;
-    --pal-night-950:#0b0a1f;--pal-night-800:#1d1b44;
-    --pal-night-300:#9f9cc4;--pal-night-50:#f1f0ff;
-    --pal-black:#000000;
+    --pal-slate-0:#11151f;--pal-slate-50:#171c28;--pal-slate-100:#090b10;
+    --pal-slate-150:#1d2433;--pal-slate-200:#252d3f;--pal-slate-300:#343f56;
+    --pal-slate-500:#8e9aaf;--pal-slate-600:#9ba7ba;--pal-slate-900:#eef2f8;
+    --pal-ice-50:#102030;--pal-ice-500:#5eb0ef;--pal-ice-700:#7cc2f8;
+    --pal-emerald-50:#0e2218;--pal-emerald-700:#52d18c;
+    --pal-amber-50:#241b0c;--pal-amber-700:#f0ba52;
+    --pal-coral-50:#291413;--pal-coral-700:#f79288;
+    --pal-cyan-50:#101f31;--pal-cyan-700:#7ab8f5;
 
-    /* Tier 2 — system semantics (what components consume) */
-    --bg:#141416;--surface:#1b1b1e;--surface-2:#212125;
-    --text:#ececee;--muted:#a5a8af;--faint:#a5a8af;
-    --line:#2d2d32;--line-strong:#3d3d44;
-    --accent:#7aa7ff;--accent-hover:#98bbff;--accent-soft:#1c2a42;--on-accent:#0b1222;
-    --ok:#63c98f;--ok-soft:#15281c;
-    --warn:#e2b453;--warn-soft:#2c2412;
-    --bad:#f2948a;--bad-soft:#331b19;
-    --info:#8db4ea;--info-soft:#172437;
-    --side:#111113;--side-text:#a5a8af;--side-strong:#ececee;--side-active:#222226;
-    --overlay:#000000b3;
+    --bg:#090b10;--surface:#11151f;--surface-2:#171c28;
+    --text:#eef2f8;--muted:#9ba7ba;--faint:#8e9aaf;
+    --line:rgba(255,255,255,0.075);--line-strong:rgba(255,255,255,0.14);
+    --surface-rim:rgba(255,255,255,0.045);
+    --accent:#5eb0ef;--accent-hover:#7cc2f8;--accent-soft:#102030;--on-accent:#050e17;
+    --ok:#52d18c;--ok-soft:#0e2218;
+    --warn:#f0ba52;--warn-soft:#241b0c;
+    --bad:#f79288;--bad-soft:#291413;
+    --info:#7ab8f5;--info-soft:#101f31;
+    --side:#0c0f16;--side-text:#95a1b5;--side-strong:#eef2f8;--side-active:rgba(94,176,239,0.13);
+    --terminal-bg:#07090e;--terminal-text:#dce4f0;--terminal-border:rgba(255,255,255,0.09);
+    --terminal-muted:#8e9aaf;--terminal-warn:#f0ba52;--terminal-bad:#f79288;--terminal-info:#7ab8f5;
+    --overlay:rgba(2,4,9,0.68);
     --focus-ring:var(--accent);
     --focus-ring-side:var(--accent);
-    --shadow:none;
-    --shadow-lg:0 16px 48px #00000080;
+    --shadow-xs:0 1px 2px rgba(0,0,0,0.28);
+    --shadow:0 3px 12px rgba(0,0,0,0.34),0 1px 2px rgba(0,0,0,0.24);
+    --shadow-lg:0 26px 68px rgba(0,0,0,0.68),0 4px 14px rgba(0,0,0,0.42);
+
+    --glass-bg:rgba(15,20,30,0.72);
+    --glass-bg-heavy:rgba(18,24,36,0.86);
+    --glass-blur:22px;
+    --glass-sat:185%;
+    --glass-rim-top:rgba(255,255,255,0.15);
+    --glass-border:rgba(148,178,218,0.15);
+    --glass-border-strong:rgba(148,178,218,0.25);
+    --glass-highlight:rgba(255,255,255,0.06);
+    --glass-specular:radial-gradient(120% 100% at 50% 0%,rgba(124,194,248,0.12),transparent 62%);
+    --glass-shadow:0 22px 54px rgba(0,0,0,0.58),0 4px 12px rgba(0,0,0,0.36);
+    --canvas-vignette:radial-gradient(64rem 28rem at 50% -6%,rgba(94,176,239,0.055),transparent 70%);
     color-scheme:dark;
 
-    /* Tier 3 — component tokens (button height, card padding, radius, motion) */
-    --font-sans:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-    --font-mono:ui-monospace,SFMono-Regular,Consolas,monospace;
-    --fs-display:1.625rem;--fs-title:1.0625rem;--fs-body:0.875rem;
-    --fs-label:0.78125rem;--fs-meta:0.75rem;--fs-micro:0.65625rem;
-    --lh-tight:1.25;--lh-body:1.6;
+    --font-sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+    --font-mono:"SF Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,"PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei",monospace;
+    --fs-display:1.375rem;--fs-title:0.9375rem;--fs-body:0.8125rem;
+    --fs-label:0.75rem;--fs-meta:0.75rem;--fs-micro:0.6875rem;
+    --lh-tight:1.22;--lh-body:1.5;
     --fw-regular:400;--fw-medium:500;--fw-semibold:600;--fw-bold:650;
     --space-1:0.25rem;--space-2:0.5rem;--space-3:0.75rem;--space-4:1rem;
     --space-5:1.25rem;--space-6:1.5rem;--space-7:2rem;--space-8:2.5rem;
-    --radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.625rem;--radius-pill:999rem;
+    --radius-xs:0.25rem;--radius-sm:0.375rem;--radius-md:0.5rem;--radius-lg:0.6875rem;--radius-pill:999rem;
     --radius:var(--radius-md);
-    --tap-min:44px;--tap-min-compact:32px;
-    --motion-fast:120ms;--motion-base:200ms;--motion-slow:300ms;
-    --ease-standard:cubic-bezier(.2,0,0,1);
-    --ease-emphasized:cubic-bezier(.2,0,0,1.2);
-    --card-pad:var(--space-6);--card-pad-compact:var(--space-4);
-    --btn-height:var(--tap-min-compact);--btn-pad-x:var(--space-4);
-    --field-height:var(--tap-min);
-    --sidebar-w:14.25rem;--sidebar-w-compact:12.25rem;--content-max:90rem;
-    --page-pad-x:var(--space-8);--page-pad-y:var(--space-7);
-    --state-hover:8%;--state-focus:12%;--state-pressed:16%;
+    --tap-min:40px;--tap-min-compact:28px;
+    --motion-fast:120ms;--motion-base:180ms;--motion-slow:260ms;
+    --ease-standard:cubic-bezier(0.2,0.8,0.2,1);
+    --ease-emphasized:cubic-bezier(0.16,1,0.3,1);
+    --ease-spring:cubic-bezier(0.16,1,0.3,1);
+    --card-pad:1rem;--card-pad-compact:0.875rem;
+    --btn-height:1.875rem;--btn-pad-x:0.75rem;
+    --field-height:2rem;
+    --sidebar-w:14rem;--sidebar-w-compact:12.5rem;--topbar-h:3.125rem;--content-max:88rem;
+    --page-pad-x:1.5rem;--page-pad-y:1.25rem;
+    --state-hover:6%;--state-focus:11%;--state-pressed:15%;
     --focus-width:2px;--focus-offset:2px;
     --border-w:1px;
-    --z-sidebar:2;--z-toast:60;--z-dialog:70;
-  --spin:var(--on-accent);
+    --z-sidebar:20;--z-header:15;--z-island:45;--z-toast:60;--z-dialog:70;
+    --spin:var(--on-accent);
   }
 }
 
 /* ============================================================ 可访问性增强 */
-
-/* 更高对比度：线框更实，次级文字收敛到正文 */
-@media (prefers-contrast: more) {
-  :root {
-    --line:#a9a9a2;--line-strong:#7d7d76;
-    --muted:#36383e;--faint:#2a2c31;
-  }
+@media (prefers-reduced-transparency: reduce) {
+  :root,
   :root[data-theme="light"] {
-    --line:#a9a9a2;--line-strong:#7d7d76;
-    --muted:#36383e;--faint:#2a2c31;
+    --glass-bg:#ffffff;--glass-bg-heavy:#ffffff;
+    --glass-blur:0px;--glass-sat:100%;
+    --glass-specular:none;--canvas-vignette:none;
   }
   :root[data-theme="dark"] {
-    --line:#4a4a52;--line-strong:#6a6a73;
-    --muted:#cfd1d6;--faint:#c2c4ca;
+    --glass-bg:#141926;--glass-bg-heavy:#141926;
+    --glass-blur:0px;--glass-sat:100%;
+    --glass-specular:none;--canvas-vignette:none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --glass-bg:#141926;--glass-bg-heavy:#141926;
+    --glass-blur:0px;--glass-sat:100%;
+    --glass-specular:none;--canvas-vignette:none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root,
+  :root[data-theme="light"] {
+    --line:#8691a4;--line-strong:#515b6e;
+    --glass-border:#6c768a;--glass-border-strong:#434d60;
+    --muted:#252b37;--faint:#2e3544;
+  }
+  :root[data-theme="dark"] {
+    --line:#4e586d;--line-strong:#77849e;
+    --glass-border:#5a657d;--glass-border-strong:#8492ae;
+    --muted:#d6deeb;--faint:#c5cfdf;
   }
 }
 @media (prefers-contrast: more) and (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --line:#4a4a52;--line-strong:#6a6a73;
-    --muted:#cfd1d6;--faint:#c2c4ca;
+    --line:#4e586d;--line-strong:#77849e;
+    --glass-border:#5a657d;--glass-border-strong:#8492ae;
+    --muted:#d6deeb;--faint:#c5cfdf;
   }
 }
 
-/* 强制颜色模式：一律走系统色，不靠颜色传达状态 */
 @media (forced-colors: active) {
   :root,
   :root[data-theme="dark"],
@@ -282,15 +348,20 @@
   :root:not([data-theme="light"]) {
     --bg:Canvas;--surface:Canvas;--surface-2:Canvas;
     --text:CanvasText;--muted:CanvasText;--faint:CanvasText;
-    --line:CanvasText;--line-strong:CanvasText;
+    --line:CanvasText;--line-strong:CanvasText;--surface-rim:transparent;
     --accent:Highlight;--accent-hover:Highlight;--accent-soft:Canvas;--on-accent:HighlightText;
     --ok:CanvasText;--ok-soft:Canvas;
     --warn:CanvasText;--warn-soft:Canvas;
     --bad:CanvasText;--bad-soft:Canvas;
     --info:CanvasText;--info-soft:Canvas;
     --side:Canvas;--side-text:CanvasText;--side-strong:CanvasText;--side-active:Highlight;
+    --terminal-bg:Canvas;--terminal-text:CanvasText;--terminal-border:CanvasText;
+    --terminal-muted:CanvasText;--terminal-warn:CanvasText;--terminal-bad:CanvasText;--terminal-info:CanvasText;
     --overlay:Canvas;
     --focus-ring:Highlight;--focus-ring-side:Highlight;
-    --shadow:none;--shadow-lg:none;
+    --shadow-xs:none;--shadow:none;--shadow-lg:none;
+    --glass-bg:Canvas;--glass-bg-heavy:Canvas;--glass-blur:0px;--glass-sat:100%;
+    --glass-rim-top:transparent;--glass-border:CanvasText;--glass-border-strong:CanvasText;
+    --glass-highlight:transparent;--glass-specular:none;--glass-shadow:none;--canvas-vignette:none;
   }
 }

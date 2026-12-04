@@ -100,3 +100,32 @@ test('nonstandard pretty error frames are recognized; malformed successes and un
   assert.equal(responseFailure({ error: { type: 'invalid_request_error', message: '[ObjectParam] [input[0].tools[0].description] [invalid_type] private-value' } }).upstream.param, 'input[0].tools[0].description');
   assert.equal(responseFailure({ type: 'error', error: { type: 'authentication_error' } }).status, 503);
 });
+
+test('TerminalEvents handles multi-frame CRLF chunks and trims buffer on early message_stop or error return', () => {
+  const seen = [];
+  const parser = new TerminalEvents('messages', (ev, type) => seen.push(type));
+  const chunk = Buffer.from(
+    'event: message_start\r\ndata: {"type":"message_start","message":{"id":"m1","model":"claude-test","usage":{}}}\r\n\r\n'
+    + 'event: content_block_delta\r\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\r\n\r\n'
+    + 'event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'
+    + 'data: {"type":"trailing_partial"'
+  );
+  assert.equal(parser.push(chunk), true);
+  assert.equal(parser.done, true);
+  assert.equal(parser.failed, false);
+  assert.deepEqual(seen, ['message_start', 'content_block_delta', 'message_stop']);
+  assert.equal(parser.buffer, 'data: {"type":"trailing_partial"', 'buffer must still be trimmed up to message_stop on early return');
+
+  const errSeen = [];
+  const errParser = new TerminalEvents('messages', (ev, type) => errSeen.push(type));
+  const errChunk = Buffer.from(
+    'data: {"type":"message_start","message":{"id":"m2","usage":{}}}\r\n\r\n'
+    + 'event: error\r\ndata: {"type":"error","error":{"type":"api_error","message":"boom"}}\r\n\r\n'
+    + 'data: {"type":"never_reached"}\r\n\r\n'
+  );
+  assert.equal(errParser.push(errChunk), true);
+  assert.equal(errParser.done, true);
+  assert.equal(errParser.failed, true);
+  assert.deepEqual(errSeen, ['message_start', 'error']);
+  assert.equal(errParser.buffer, 'data: {"type":"never_reached"}\r\n\r\n', 'buffer must be trimmed up to error frame on early return');
+});

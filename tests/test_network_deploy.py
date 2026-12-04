@@ -40,7 +40,13 @@ class DeploymentTests(unittest.TestCase):
         self.version = '0.6.0'
         # What the new image carries at HOST_FILES paths; tests may alter it.
         self.image_files = {'deploy-agent.py': b'NEW_AGENT = 2\n', 'panel-host.py': b'PANEL = 1\n',
-                            'web/index.html': b'<html>', 'web/app.js': b'new app', 'web/style.css': b'css',
+                            'web/index.html': b'<html>', 'web/app.js': b'new app',
+                            'web/state.js': b'//state', 'web/dom.js': b'//dom', 'web/icons.js': b'//icons', 'web/api.js': b'//api',
+                            'web/theme.js': b'//theme', 'web/filters.js': b'//filters',
+                            'web/overview.js': b'//overview', 'web/accounts.js': b'//accounts',
+                            'web/models.js': b'//models', 'web/usage.js': b'//usage',
+                            'web/logs.js': b'//logs', 'web/release.js': b'//release',
+                            'web/palette.js': b'//palette', 'web/style.css': b'css',
                             'web/tokens.css': b':root{}', 'web/modal.js': b'//modal', 'web/undo.js': b'//undo',
                             'web/icon.png': b'PNG'}
 
@@ -403,7 +409,7 @@ class HostSelfUpdateTests(DeploymentTests):
         self.assertEqual((self.host / 'web' / 'app.js').read_text(), 'old app')
         self.assertFalse((self.host / 'panel-host.py').exists(), 'a file added by the release is removed again')
         self.assertEqual(self.calls[-1][0], 'systemd-run')
-        self.assertEqual(agent.status()['host_restored'], ['deploy-agent.py', 'panel-host.py', 'web/index.html', 'web/app.js', 'web/style.css', 'web/tokens.css', 'web/modal.js', 'web/undo.js', 'web/icon.png'])
+        self.assertEqual(agent.status()['host_restored'], list(m.HOST_FILES.keys()))
 
     def test_container_failure_after_staging_leaves_host_tools_untouched(self):
         agent = self.agent()

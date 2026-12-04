@@ -21,9 +21,15 @@ HOST_DIR = Path('/opt/mirasim-deploy')
 # Host tools ship inside the same digest-pinned bridge image; they are copied out only after the
 # image passed version + selftest checks, so one web click upgrades containers AND this service.
 HOST_FILES = {'deploy-agent.py': '/app/scripts/deploy-agent.py', 'panel-host.py': '/app/scripts/panel-host.py',
-              'web/index.html': '/app/web/index.html', 'web/app.js': '/app/web/app.js', 'web/style.css': '/app/web/style.css',
-              'web/tokens.css': '/app/web/tokens.css', 'web/modal.js': '/app/web/modal.js', 'web/undo.js': '/app/web/undo.js',
-              'web/icon.png': '/app/web/icon.png'}
+              'web/index.html': '/app/web/index.html', 'web/app.js': '/app/web/app.js',
+              'web/state.js': '/app/web/state.js', 'web/dom.js': '/app/web/dom.js', 'web/icons.js': '/app/web/icons.js', 'web/api.js': '/app/web/api.js',
+              'web/theme.js': '/app/web/theme.js', 'web/filters.js': '/app/web/filters.js',
+              'web/overview.js': '/app/web/overview.js', 'web/accounts.js': '/app/web/accounts.js',
+              'web/models.js': '/app/web/models.js', 'web/usage.js': '/app/web/usage.js',
+              'web/logs.js': '/app/web/logs.js', 'web/release.js': '/app/web/release.js',
+              'web/palette.js': '/app/web/palette.js', 'web/style.css': '/app/web/style.css',
+              'web/tokens.css': '/app/web/tokens.css', 'web/modal.js': '/app/web/modal.js',
+              'web/undo.js': '/app/web/undo.js', 'web/icon.png': '/app/web/icon.png'}
 SERVICE_FILES = ('deploy-agent.py', 'panel-host.py')
 
 

@@ -2,7 +2,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { DEFAULT_CONFIG, deepMerge, validateConfig } = require('../mirasim-bridge');
+const { DEFAULT_CONFIG, deepMerge, validateConfig } = require('../lib/config');
 
 function readConfig(dest) {
   const file = path.join(dest, 'config.json');

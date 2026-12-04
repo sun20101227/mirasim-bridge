@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { profileDirectory, createCredential, startLogin, startEmailLogin, manualInput, listProfiles } = require('../lib/login');
 const { RelayClient, request, readText } = require('../lib/relay');
-const { DEFAULT_CONFIG, deepMerge, validateConfig } = require('../mirasim-bridge');
+const { DEFAULT_CONFIG, deepMerge, validateConfig } = require('../lib/config');
 
 function profileConfig(base, name, flags) {
   const cfg = deepMerge(deepMerge({}, DEFAULT_CONFIG), base);

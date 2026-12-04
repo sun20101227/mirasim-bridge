@@ -12,6 +12,13 @@ function readWeb(file) {
   assert.ok(fs.existsSync(full), `web/${file} missing`);
   return fs.readFileSync(full, 'utf8');
 }
+function readAllWebJs() {
+  const webDir = path.join(ROOT, 'web');
+  return fs.readdirSync(webDir)
+    .filter((f) => f.endsWith('.js'))
+    .sort()
+    .map((f) => ({ file: f, source: fs.readFileSync(path.join(webDir, f), 'utf8') }));
+}
 
 const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
 const CONTROLS = new Set(['input', 'select', 'textarea']);
@@ -284,31 +291,33 @@ test('html-navigation: skip link and three-way theme switcher exist', () => {
   assert.deepEqual(problems, [], `navigation violations:\n  ${problems.join('\n  ')}`);
 });
 
-test('js-no-blocking-dialogs: app.js uses no confirm/alert/prompt', () => {
-  const source = readWeb('app.js');
-  const code = stripJs(source);
+test('js-no-blocking-dialogs: web/*.js uses no confirm/alert/prompt', () => {
   const hits = [];
-  const seen = new Set();
-  const record = (call, index) => {
-    const line = lineOf(source, index);
-    if (seen.has(`${line}:${call}`)) return;
-    seen.add(`${line}:${call}`);
-    const text = source.split('\n')[line - 1].trim();
-    hits.push(`line ${line}: ${call}(  -- ${text.slice(0, 90)}`);
-  };
-  // Bare global calls plus explicit window/globalThis/self aliases; an
-  // object-qualified call such as `MiraModal.confirm(` is the in-page dialog.
-  const bare = /(?:^|[^.\w$])(confirm|alert|prompt)\s*\(/g;
-  let m;
-  while ((m = bare.exec(code))) record(m[1], m.index + m[0].indexOf(m[1]));
-  const native = /\b(?:window|globalThis|self|win|rootWin)\s*\.\s*(confirm|alert|prompt)\s*\(/g;
-  while ((m = native.exec(code))) record(`${m[0].split('(')[0]}`.trim() + '(', m.index);
+  for (const { file, source } of readAllWebJs()) {
+    const code = stripJs(source);
+    const seen = new Set();
+    const record = (call, index) => {
+      const line = lineOf(source, index);
+      if (seen.has(`${line}:${call}`)) return;
+      seen.add(`${line}:${call}`);
+      const text = source.split('\n')[line - 1].trim();
+      hits.push(`${file} line ${line}: ${call}(  -- ${text.slice(0, 90)}`);
+    };
+    // Bare global calls plus explicit window/globalThis/self aliases; an
+    // object-qualified call such as `MiraModal.confirm(` is the in-page dialog.
+    const bare = /(?:^|[^.\w$])(confirm|alert|prompt)\s*\(/g;
+    let m;
+    while ((m = bare.exec(code))) record(m[1], m.index + m[0].indexOf(m[1]));
+    const native = /\b(?:window|globalThis|self|win|rootWin)\s*\.\s*(confirm|alert|prompt)\s*\(/g;
+    while ((m = native.exec(code))) record(`${m[0].split('(')[0]}`.trim() + '(', m.index);
+  }
   assert.deepEqual(hits, [], `native blocking dialogs must be replaced by the in-page .dialog component:\n  ${hits.join('\n  ')}`);
 });
 
 test('js-routing-and-theme: theme is written to the document element, hash routing is live, field errors are associated', () => {
-  const source = readWeb('app.js');
-  const code = stripJs(source);
+  const files = readAllWebJs();
+  const source = files.map((f) => f.source).join('\n');
+  const code = files.map((f) => stripJs(f.source)).join('\n');
   const problems = [];
 
   // `root` aliases document.documentElement in this codebase, so accept either
@@ -316,18 +325,20 @@ test('js-routing-and-theme: theme is written to the document element, hash routi
   const rootAlias = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*[^;\n]*document\.documentElement/.exec(code);
   const writesTheme = /documentElement\.dataset\.theme\s*=/.test(code)
     || /documentElement\.setAttribute\(\s*['"`]data-theme/.test(code)
+    || /getRoot\(\)[\s\S]{0,60}?\.dataset\.theme\s*=/.test(code)
+    || /\broot\.dataset\.theme\s*=/.test(code)
     || (rootAlias && new RegExp('\\b' + rootAlias[1].replace(/[$]/g, '\\$&') + '\\.dataset\\.theme\\s*=').test(code));
-  if (!writesTheme) problems.push('app.js never writes document.documentElement.dataset.theme (theme switching is dead code)');
+  if (!writesTheme) problems.push('web/*.js never writes document.documentElement.dataset.theme (theme switching is dead code)');
 
-  if (!/['"]hashchange['"]/.test(code) && !/hashchange/.test(source)) problems.push('app.js does not listen for "hashchange"');
-  if (!/location\.hash\b/.test(code)) problems.push('app.js never reads location.hash (views are not deep-linkable)');
+  if (!/['"]hashchange['"]/.test(code) && !/hashchange/.test(source)) problems.push('web/*.js does not listen for "hashchange"');
+  if (!/location\.hash\b/.test(code)) problems.push('web/*.js never reads location.hash (views are not deep-linkable)');
 
-  const commentText = extractComments(source);
+  const commentText = files.map((f) => extractComments(f.source)).join('\n');
   const markedComment = /form|field|input|label/i.test(commentText)
     && /(aria-invalid|aria-errormessage|aria-describedby|error[- ]?associat|associat\w*\s+(?:each\s+)?(?:field\s+)?error)/i.test(commentText);
   if (!/aria-invalid/.test(code) && !markedComment) {
-    problems.push('app.js neither sets aria-invalid nor documents how form field errors are associated');
+    problems.push('web/*.js neither sets aria-invalid nor documents how form field errors are associated');
   }
 
-  assert.deepEqual(problems, [], `app.js a11y/routing violations:\n  ${problems.join('\n  ')}`);
+  assert.deepEqual(problems, [], `web/*.js a11y/routing violations:\n  ${problems.join('\n  ')}`);
 });

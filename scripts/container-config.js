@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const b = require('../mirasim-bridge');
+const b = require('../lib/config');
 
 function apply(raw, file = '/data/config.json') {
   if (Buffer.byteLength(raw) > 1024 * 1024) throw Error('Configuration is too large');

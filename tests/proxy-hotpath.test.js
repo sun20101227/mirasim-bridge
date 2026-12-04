@@ -9,7 +9,11 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const b = require('../mirasim-bridge');
-const { relayAgent } = require('../lib/relay');
+const { RelayClient, relayAgent } = require('../lib/relay');
+const { normalizeResponses } = require('../lib/responses');
+const { SpaceGateway } = require('../lib/space-gateway');
+const { logFailure } = require('../lib/log');
+const { waitForSlot } = require('../lib/proxy');
 
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = (s) => new Promise((r) => { s.close(r); s.closeAllConnections?.(); });
@@ -166,4 +170,307 @@ test('an account that keeps flapping waits longer before each RESUME; pausing is
     await sm.onProbe(true);
     assert.equal(sm.flaps, 0);
   } finally { Object.assign(b.s2, original); }
+});
+
+test('stale reusedSocket ECONNRESET before headers auto-retries once on fresh socket (relay & session); post-header/non-reused/4xx-5xx never retry', async (t) => {
+  const net = require('node:net');
+  // 1. Relay backend: upstream closes idle keep-alive socket right as the second request arrives.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-stale-relay-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let relayReqCount = 0;
+  let relayConnCount = 0;
+  let dropNextReused = false;
+  let upstreamStatus = 200;
+  let postHeaderDrop = false;
+  const relaySrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/device/session') return res.end(JSON.stringify({ ticket: 'tkt', expiresIn: 600 }));
+      if (dropNextReused) {
+        dropNextReused = false;
+        req.socket.destroy();
+        return;
+      }
+      relayReqCount++;
+      if (postHeaderDrop) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"type":"message_start","message":{"id":"m","usage":{}}}\n\n');
+        setTimeout(() => res.destroy(), 10);
+        return;
+      }
+      if (upstreamStatus !== 200) {
+        res.writeHead(upstreamStatus, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { message: 'status ' + upstreamStatus } }));
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'msg', type: 'message', role: 'assistant', model: 'claude-haiku-5-5', stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'ok' }], usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+  });
+  relaySrv.on('connection', () => { relayConnCount++; });
+  const relayOrigin = `http://127.0.0.1:${await listen(relaySrv)}`;
+  t.after(() => close(relaySrv));
+
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: relayOrigin, auth_url: relayOrigin, setting_json: 'setting.json' };
+  cfg.constraints.disabled_models = [];
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify({
+    type: 'mirasim', access_token: 'access-stale', refresh_token: 'refresh-stale',
+    device_private_key: key, expired: new Date(Date.now() + 3600000).toISOString(),
+  }));
+  const ctx = b.newAccountCtx('stale');
+  const recorded = [];
+  ctx.usageStore = { record: async (row) => recorded.push(row), query: async () => ({}), setPrice: async () => ({}) };
+  const app = b.createBridgeServer(cfg, ctx, 'secret', 4);
+  const port = await listen(app);
+  t.after(() => close(app));
+
+  const callMsg = () => new Promise((resolve, reject) => {
+    const data = JSON.stringify({ model: 'claude-haiku-5-5', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] });
+    const req = http.request({ host: '127.0.0.1', port, path: '/v1/messages', method: 'POST',
+      headers: { 'x-api-key': 'secret', 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } },
+      (r) => { let body = ''; r.setEncoding('utf8'); r.on('data', (c) => { body += c; }); r.on('end', () => resolve({ status: r.statusCode, body })); });
+    req.on('error', reject);
+    req.end(data);
+  });
+
+  // Warm the keep-alive socket pool.
+  assert.equal((await callMsg()).status, 200);
+  const connsBefore = relayConnCount;
+  // Arm stale socket destruction on next reuse: request should transparently retry once with agent:false and succeed!
+  dropNextReused = true;
+  const beforeRelay = relayReqCount;
+  const recovered = await callMsg();
+  assert.equal(recovered.status, 200, recovered.body);
+  assert.equal(relayConnCount, connsBefore + 1, 'retry opened a brand-new fresh socket after reusedSocket drop');
+  assert.equal(relayReqCount, beforeRelay + 1, 'server only processed the retried request once');
+  assert.equal(recorded.at(-1).attempts, 1, 'st.attempts must not double-count internal socket retry');
+
+  // Verify 4xx / 5xx HTTP responses are NOT retried.
+  for (const st of [400, 500, 503, 401]) {
+    upstreamStatus = st;
+    const before = relayReqCount;
+    const res = await callMsg();
+    assert.ok(res.status >= 400);
+    assert.equal(relayReqCount, before + 1, `HTTP ${st} must never retry`);
+  }
+  upstreamStatus = 200;
+  const relayClient = b.getRelay(cfg);
+  relayClient.ticketRetry = 0; relayClient.forceRefresh = false; relayClient.refreshRetry = 0;
+
+  // Verify post-header stream drop is NOT retried.
+  postHeaderDrop = true;
+  const beforePostDrop = relayReqCount;
+  const dropped = await callMsg();
+  assert.equal(dropped.status, 200);
+  assert.match(dropped.body, /upstream_stream_truncated|upstream_stream_interrupted/);
+  assert.equal(relayReqCount, beforePostDrop + 1, 'post-header failure must never retry');
+  postHeaderDrop = false;
+
+  // Verify non-reused socket failure (fresh socket immediately reset) is NOT retried.
+  let freshConnAttempts = 0;
+  const deadSrv = net.createServer((sock) => { freshConnAttempts++; sock.destroy(); });
+  const deadPort = await listen(deadSrv);
+  t.after(() => close(deadSrv));
+  const deadClient = new RelayClient({ url: `http://127.0.0.1:${deadPort}`, auth_url: `http://127.0.0.1:${deadPort}`, setting_json: path.join(dir, 'setting.json'), client_version: '0.0.354' });
+  deadClient.ticket = 'tkt'; deadClient.ticketExpires = Date.now() + 600000;
+  await assert.rejects(deadClient.request({ path: '/v1/models' }));
+  assert.equal(freshConnAttempts, 1, 'non-reused fresh socket failure must not retry');
+
+  // 2. Session backend (requestUpstream): reused keep-alive socket drop recovers once.
+  let sessDrop = false;
+  let sessHits = 0;
+  let sessConns = 0;
+  const sessSrv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (sessDrop) { sessDrop = false; req.socket.destroy(); return; }
+      sessHits++;
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}');
+    });
+  });
+  sessSrv.on('connection', () => { sessConns++; });
+  const sessPort = await listen(sessSrv);
+  t.after(() => close(sessSrv));
+  const sessAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => sessAgent.destroy());
+  const target = { port: sessPort, basePath: '', token: 'tok' };
+  const r1 = await b.requestUpstream(target, sessAgent, { method: 'GET', path: '/v1/models', headers: {} });
+  await b.readStreamText(r1);
+  assert.equal(sessConns, 1);
+  sessDrop = true;
+  const beforeSess = sessHits;
+  const r2 = await b.requestUpstream(target, sessAgent, { method: 'GET', path: '/v1/models', headers: {} });
+  assert.equal(r2.statusCode, 200);
+  assert.equal(await b.readStreamText(r2), '{"ok":true}');
+  assert.equal(sessConns, 2);
+  assert.equal(sessHits, beforeSess + 1);
+});
+
+test('normalizeResponses({ own: true }) avoids structuredClone while default preserves immutability, and proxy parses /v1/responses once', async (t) => {
+  const input = { model: 'gpt-6-astra', input: 'hi', stream: false, temperature: 0.5 };
+  const snap = structuredClone(input);
+  const cloned = normalizeResponses(input, { defaultEffort: 'high' });
+  assert.deepEqual(input, snap, 'default own=false must not mutate caller input');
+  assert.equal(cloned.body.stream, true);
+  assert.equal(cloned.body.temperature, undefined);
+
+  const ownedInput = structuredClone(input);
+  const owned = normalizeResponses(ownedInput, { defaultEffort: 'high', own: true });
+  assert.equal(owned.body, ownedInput, 'own=true normalizes in place without structuredClone');
+  assert.deepEqual(owned.body, cloned.body);
+
+  // Integration check: large /v1/responses payload is JSON.parsed only once on proxy hotpath.
+  const { post } = await setup(t);
+  const largePayload = JSON.stringify({
+    model: 'gpt-6-astra',
+    stream: false,
+    input: [{ role: 'user', content: 'x'.repeat(32768) }],
+  });
+  const realParse = JSON.parse;
+  let clientBodyParses = 0;
+  JSON.parse = function (text, ...rest) {
+    if (text === largePayload) clientBodyParses++;
+    return realParse.call(this, text, ...rest);
+  };
+  try {
+    // Upstream mock in setup returns Anthropic JSON; we only inspect parse count in prepareProxyBody.
+    await post('/v1/responses', null, largePayload);
+    assert.equal(clientBodyParses, 1, 'large /v1/responses body must be JSON.parsed at most once');
+  } finally {
+    JSON.parse = realParse;
+  }
+});
+
+test('Content-Length > limit fails fast with 413 and Connection: close without buffering the body', async (t) => {
+  const net = require('node:net');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-413-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'relay', bridge_secret: 'secret', _config_path: path.join(dir, 'config.json') });
+  cfg.relay = { ...cfg.relay, url: 'http://127.0.0.1:1', auth_url: 'http://127.0.0.1:1', setting_json: 'setting.json' };
+  cfg.forward.replay_buffer_mb = 1;
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  fs.writeFileSync(path.join(dir, 'setting.json'), JSON.stringify({
+    type: 'mirasim', access_token: 'a', refresh_token: 'r', device_private_key: key, expired: new Date(Date.now() + 3600000).toISOString(),
+  }));
+  const ctx = b.newAccountCtx('413');
+  const app = b.createBridgeServer(cfg, ctx, 'secret', 2);
+  const port = await listen(app);
+  t.after(() => close(app));
+
+  // Send only headers declaring 50MB without sending the body: server must reject immediately.
+  const t0 = Date.now();
+  const raw = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write('POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nContent-Length: 52428800\r\n\r\n');
+    });
+    let out = '';
+    sock.on('data', (c) => { out += c.toString('utf8'); });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+  });
+  const elapsed = Date.now() - t0;
+  assert.match(raw, /^HTTP\/1\.1 413 /);
+  assert.match(raw, /\r\nconnection: close\r\n/i);
+  assert.match(raw, /request_too_large/);
+  assert.ok(elapsed < 500, `expected immediate fail-fast 413 + close, took ${elapsed}ms`);
+  assert.equal(ctx.inflight, 0);
+
+  // Also verify Transfer-Encoding: chunked exceeding replay_buffer_mb returns 413 + Connection: close AND closes the TCP socket promptly.
+  const t1 = Date.now();
+  const chunkedRaw = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write('POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n');
+      const chunk = 'a'.repeat(1200 * 1024);
+      sock.write(chunk.length.toString(16) + '\r\n' + chunk + '\r\n0\r\n\r\n');
+    });
+    let out = '';
+    sock.on('data', (c) => { out += c.toString('utf8'); });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+  });
+  const chunkedElapsed = Date.now() - t1;
+  assert.match(chunkedRaw, /^HTTP\/1\.1 413 /);
+  assert.match(chunkedRaw, /\r\nconnection: close\r\n/i);
+  assert.match(chunkedRaw, /request_too_large/);
+  assert.ok(chunkedElapsed < 500, `expected chunked 413 socket to close promptly, took ${chunkedElapsed}ms`);
+  assert.equal(ctx.inflight, 0);
+});
+
+test('SpaceGateway caps handshake is event-driven (no setInterval polling, < 48ms)', async () => {
+  class FastSocket {
+    constructor() { this.readyState = 0; this.listeners = new Map(); FastSocket.last = this; }
+    addEventListener(type, fn) { (this.listeners.get(type) || this.listeners.set(type, []).get(type)).push(fn); }
+    send(raw) {
+      const frame = JSON.parse(raw);
+      if (frame.type === 'gatewayAuth') {
+        queueMicrotask(() => {
+          for (const fn of this.listeners.get('message') || []) fn({ data: JSON.stringify({ type: 'gatewayHostCaps', caps: ['ctl'] }) });
+        });
+      }
+    }
+    close() { this.readyState = 3; }
+    open() { this.readyState = 1; for (const fn of this.listeners.get('open') || []) fn({}); }
+  }
+  const origWs = globalThis.WebSocket;
+  const origInterval = globalThis.setInterval;
+  let intervalCalls = 0;
+  globalThis.WebSocket = FastSocket;
+  globalThis.setInterval = (...args) => { intervalCalls++; return origInterval(...args); };
+  try {
+    const gw = new SpaceGateway({
+      nodeId: 'space-fast',
+      gatewayUrl: 'wss://127.0.0.1/ws',
+      mint: async () => ({ status: 200, json: { session: 'h.e30.s', gatewayUrl: 'wss://127.0.0.1/ws' } }),
+    });
+    const t0 = process.hrtime.bigint();
+    const p = gw.connect();
+    for (let i = 0; i < 50 && !FastSocket.last; i++) await delay(1);
+    FastSocket.last.open();
+    await p;
+    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    assert.deepEqual(gw.caps, ['ctl']);
+    assert.equal(intervalCalls, 0, 'connect() must not poll with setInterval');
+    assert.ok(ms < 48, `expected event-driven handshake < 48ms, got ${ms.toFixed(2)}ms`);
+    gw.close();
+  } finally {
+    globalThis.WebSocket = origWs;
+    globalThis.setInterval = origInterval;
+  }
+});
+
+test('logFailure writes asynchronously without blocking the event loop', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-asynclog-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const logFile = path.join(dir, 'requests.log');
+  const cfg = { forward: { log_failures: true, failure_log: logFile } };
+  const realAppendSync = fs.appendFileSync;
+  fs.appendFileSync = () => { throw Error('sync appendFileSync must not be called'); };
+  try {
+    const p1 = logFailure(cfg, { status: 400, msg: 'one' });
+    const p2 = logFailure(cfg, { status: 400, msg: 'two' });
+    await Promise.all([p1, p2]);
+  } finally {
+    fs.appendFileSync = realAppendSync;
+  }
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines.map((l) => l.msg), ['one', 'two']);
+});
+
+test('waitForSlot cleans up queued waiter when res closes before slot is granted', async () => {
+  const { EventEmitter } = require('node:events');
+  const ctx = { slotWaiters: [] };
+  const req = new EventEmitter();
+  const res = new EventEmitter();
+  res.writableEnded = false;
+  const waiting = waitForSlot(ctx, 5000, req, res);
+  assert.equal(ctx.slotWaiters.length, 1);
+  res.emit('close');
+  assert.equal(await waiting, false);
+  assert.equal(ctx.slotWaiters.length, 0);
 });

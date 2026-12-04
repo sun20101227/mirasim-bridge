@@ -50,9 +50,9 @@ NODE_BIN=$(command -v node)
 [[ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 18')" == true ]] || die 'Node >=18 required'
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 DEST=/opt/mirasim-bridge
-FILES=(mirasim-bridge.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js web/index.html web/app.js web/style.css web/icon.png scripts/account-login.js scripts/deployment.js scripts/panel-bridge.js MEMBERSHIP-WINDOWS.md USAGE.md ACCOUNTS.md UPGRADE-0.5.0.md README.md DEPLOY.md DOCKER.md SUB2API-PLUGIN.md MULTI-MODEL.md RELAY.md SPACE-CREDIT.md WIRE-FORMAT.md AUDIT.md CHANGELOG.md DESIGN.md THIRD-PARTY-NOTICES.md licenses/cpa-plugin-mirasim.txt licenses/CLIProxyAPI.txt config.example.json)
+FILES=(mirasim-bridge.js lib/config.js lib/log.js lib/models.js lib/session-backend.js lib/clients.js lib/sub2api.js lib/accounts.js lib/proxy.js lib/cli.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js lib/roster.js lib/space-gateway.js lib/space-messages.js web/index.html web/app.js web/state.js web/dom.js web/icons.js web/api.js web/theme.js web/filters.js web/overview.js web/accounts.js web/models.js web/usage.js web/logs.js web/release.js web/palette.js web/style.css web/tokens.css web/modal.js web/undo.js web/icon.png scripts/account-login.js scripts/deployment.js MEMBERSHIP-WINDOWS.md USAGE.md ACCOUNTS.md UPGRADE-0.5.0.md README.md DEPLOY.md DOCKER.md SUB2API-PLUGIN.md MULTI-MODEL.md RELAY.md SPACE-CREDIT.md WIRE-FORMAT.md AUDIT.md CHANGELOG.md DESIGN.md THIRD-PARTY-NOTICES.md licenses/cpa-plugin-mirasim.txt licenses/CLIProxyAPI.txt config.example.json)
 for file in "${FILES[@]}" mirasim-bridge.service; do [[ -f "$SCRIPT_DIR/$file" ]] || die "Package incomplete: $file"; done
-for file in mirasim-bridge.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js scripts/account-login.js scripts/deployment.js; do node --check "$SCRIPT_DIR/$file"; done
+for file in mirasim-bridge.js lib/config.js lib/log.js lib/models.js lib/session-backend.js lib/clients.js lib/sub2api.js lib/accounts.js lib/proxy.js lib/cli.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js lib/roster.js lib/space-gateway.js lib/space-messages.js scripts/account-login.js scripts/deployment.js; do node --check "$SCRIPT_DIR/$file"; done
 EXISTING=0
 if [[ -f "$DEST/config.json" ]]; then
   EXISTING=1
@@ -122,7 +122,7 @@ const [dir, dest, url, name, group, host, publicUrl, backend] = process.argv.sli
 require(dir + '/scripts/deployment').newConfig({ dest, url, name, group, host, publicUrl, backend, adminKey: process.env.ADMIN_KEY });
 NODE
 fi
-install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$DEST" "$DEST/lib" "$DEST/licenses" "$DEST/scripts"
+install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$DEST" "$DEST/lib" "$DEST/web" "$DEST/licenses" "$DEST/scripts"
 for file in "${FILES[@]}"; do
   [[ "$(readlink -f "$SCRIPT_DIR/$file")" == "$DEST/$file" ]] || install -m 0644 "$SCRIPT_DIR/$file" "$DEST/$file"
 done

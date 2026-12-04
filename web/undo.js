@@ -32,14 +32,19 @@
 
   function timerApi() {
     var g = typeof globalThis !== 'undefined' ? globalThis : null;
-    var set = g && typeof g.setTimeout === 'function' ? g.setTimeout : null;
-    var clear = g && typeof g.clearTimeout === 'function' ? g.clearTimeout : null;
-    if (!set || !clear) {
-      /* Bare `setTimeout` may still exist even when globalThis is shimmed. */
-      if (typeof setTimeout === 'function') set = setTimeout;
-      if (typeof clearTimeout === 'function') clear = clearTimeout;
+    var setFn = g && typeof g.setTimeout === 'function' ? g.setTimeout : null;
+    var clearFn = g && typeof g.clearTimeout === 'function' ? g.clearTimeout : null;
+    if (setFn && clearFn) {
+      return {
+        set: function (fn, ms) { return g.setTimeout(fn, ms); },
+        clear: function (id) { return g.clearTimeout(id); }
+      };
     }
-    return { set: set, clear: clear };
+    /* Bare `setTimeout` may still exist even when globalThis is shimmed. */
+    return {
+      set: typeof setTimeout === 'function' ? function (fn, ms) { return setTimeout(fn, ms); } : null,
+      clear: typeof clearTimeout === 'function' ? function (id) { return clearTimeout(id); } : null
+    };
   }
 
   /* ------------------------------------------------- shared DOM helpers */

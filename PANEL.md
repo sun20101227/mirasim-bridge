@@ -146,7 +146,7 @@ server {
 需要仅查看某个 bridge 时，8787 上的 `/panel` 提供状态、额度、模型及凭证保存；不会启用镜像更新或容器启停。该页面使用卷内 `.panel-key`，首次通过以下命令取得：
 
 ```bash
-printf '%s' '{"operation":"panel-key"}' | docker compose exec -T bridge node /app/scripts/panel-bridge.js
+docker compose exec -T bridge cat /data/.panel-key
 ```
 
 主推荐仍是反代宿主机 8790 的完整后台；两种页面的密钥不能混用。

@@ -13,12 +13,17 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 const FILES = [
-  'mirasim-bridge.js', 'lib/panel.js', 'lib/relay.js', 'lib/responses.js', 'lib/roster.js',
+  'mirasim-bridge.js', 'lib/config.js', 'lib/log.js', 'lib/models.js', 'lib/session-backend.js',
+  'lib/clients.js', 'lib/sub2api.js', 'lib/accounts.js', 'lib/proxy.js', 'lib/cli.js',
+  'lib/panel.js', 'lib/relay.js', 'lib/responses.js', 'lib/roster.js',
   'lib/sse.js', 'lib/usage.js', 'lib/login.js', 'lib/quota.js', 'lib/membership.js',
   'lib/window-keeper.js', 'lib/space-credit.js', 'lib/space-gateway.js', 'lib/space-messages.js',
-  'scripts/panel-bridge.js', 'scripts/account-login.js',
+  'scripts/account-login.js',
   'scripts/deployment.js', 'scripts/container-config.js', 'scripts/healthcheck.js',
-  'scripts/export-credential.js', 'web/app.js', 'web/modal.js', 'web/undo.js',
+  'scripts/export-credential.js',
+  'web/app.js', 'web/state.js', 'web/dom.js', 'web/icons.js', 'web/api.js', 'web/theme.js', 'web/filters.js',
+  'web/overview.js', 'web/accounts.js', 'web/models.js', 'web/usage.js', 'web/logs.js',
+  'web/release.js', 'web/palette.js', 'web/modal.js', 'web/undo.js',
 ];
 
 /**
@@ -29,7 +34,7 @@ const FILES = [
 function topLevelDeclarations(source) {
   const found = [];
   for (const line of source.split('\n')) {
-    const m = line.match(/^(?:async\s+)?(?:function\s+(\w+)|const\s+(\w+)|let\s+(\w+)|class\s+(\w+))/);
+    const m = line.match(/^(?:export\s+)?(?:async\s+)?(?:function\s+(\w+)|const\s+(\w+)|let\s+(\w+)|class\s+(\w+))/);
     if (m) found.push(m[1] || m[2] || m[3] || m[4]);
   }
   return found;

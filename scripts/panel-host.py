@@ -2,27 +2,39 @@
 import gzip
 import hashlib
 import hmac
+import http.client
 import json
+import re
 import secrets
-import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 ASSETS = {'/panel': ('index.html', 'text/html'), '/panel/': ('index.html', 'text/html'),
-          '/panel/app.js': ('app.js', 'text/javascript'), '/panel/style.css': ('style.css', 'text/css'),
+          '/panel/app.js': ('app.js', 'text/javascript'), '/panel/state.js': ('state.js', 'text/javascript'),
+          '/panel/dom.js': ('dom.js', 'text/javascript'), '/panel/icons.js': ('icons.js', 'text/javascript'),
+          '/panel/api.js': ('api.js', 'text/javascript'),
+          '/panel/theme.js': ('theme.js', 'text/javascript'), '/panel/filters.js': ('filters.js', 'text/javascript'),
+          '/panel/overview.js': ('overview.js', 'text/javascript'), '/panel/accounts.js': ('accounts.js', 'text/javascript'),
+          '/panel/models.js': ('models.js', 'text/javascript'), '/panel/usage.js': ('usage.js', 'text/javascript'),
+          '/panel/logs.js': ('logs.js', 'text/javascript'), '/panel/release.js': ('release.js', 'text/javascript'),
+          '/panel/palette.js': ('palette.js', 'text/javascript'), '/panel/style.css': ('style.css', 'text/css'),
           '/panel/tokens.css': ('tokens.css', 'text/css'), '/panel/modal.js': ('modal.js', 'text/javascript'),
           '/panel/undo.js': ('undo.js', 'text/javascript'), '/panel/icon.png': ('icon.png', 'image/png')}
 SECURITY_HEADERS = {'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
                     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"}
-OPERATIONS = {'status', 'summary', 'models', 'model', 'models/family', 'settings', 'test', 'profiles', 'groups', 'login/start', 'login/complete', 'login/status', 'login/cancel',
-              'accounts', 'account/host', 'account/unhost', 'account/pause', 'account/resume', 'account/access', 'account/check', 'account/check/status', 'membership/refresh', 'window-keeper', 'window-keeper/check', 'codex', 'logs', 'usage', 'usage/pricing', 'account/import',
-              'reauth', 'space-credit', 'space-pool', 'space-members', 'space-delete',
-              'space-transfer', 'space-backend'}
-READ_OPERATIONS = {'status', 'summary', 'models', 'profiles', 'groups', 'accounts', 'logs', 'login/status', 'account/access', 'account/check', 'account/check/status', 'membership/refresh', 'usage',
-                   'reauth', 'space-credit', 'space-members', 'space-backend'}
+HOST_OPERATIONS = {'targets', 'deployment', 'events', 'release/check', 'release/follow-latest',
+                   'deploy', 'rollback', 'start', 'stop', 'attach'}
+HOST_INTERNAL_OPS = {'profile/info'}
+# Used only before a target's bridge has been contacted or when an older bridge lacks /__panel/_ops.
+FALLBACK_READ_OPS = {'status', 'summary', 'models', 'profiles', 'groups', 'accounts', 'logs',
+                     'login/status', 'account/access', 'account/check', 'account/check/status',
+                     'membership/refresh', 'usage', 'reauth', 'space-credit', 'space-members',
+                     'space-backend'}
+OP_RE = re.compile(r'[a-z][a-z0-9/-]{0,63}')
+MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024
 
 # The host handler runs on a ThreadingHTTPServer: guard the shared cache.
 _asset_cache = {}
@@ -79,29 +91,14 @@ def matches_etag(header, etag):
     return False
 
 
-def command_input(args, data, timeout=55):
-    try:
-        p = subprocess.run(args, input=json.dumps(data), text=True, capture_output=True, timeout=timeout)
-        if p.returncode or len(p.stdout) > 2 * 1024 * 1024:
-            raise ValueError()
-        result = json.loads(p.stdout)
-        if result.get('status') != 200:
-            error = result.get('data', {}).get('error') if isinstance(result.get('data'), dict) else None
-            if isinstance(error, str) and 0 < len(error) <= 240:
-                raise ValueError(error)
-            raise ValueError()
-        return result['data']
-    except ValueError as err:
-        if str(err):
-            raise
-        raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
-    except Exception:
-        raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
+class _BridgeAuthError(Exception):
+    pass
 
 
 class Console:
-    def __init__(self, agent, persist, run_input=command_input):
-        self.agent, self.persist, self.run_input = agent, persist, run_input
+    def __init__(self, agent, persist, bridge_call=None):
+        self.agent, self.persist = agent, persist
+        self._bridge_call = bridge_call
         self.audit_file = agent.state_file.parent / 'panel-events.json'
         self.events = []
         try:
@@ -110,6 +107,10 @@ class Console:
             pass
         self.event_lock = threading.Lock()
         self.release_cache, self.release_lock = None, threading.Lock()
+        self._bridge_cache = {}
+        self._bridge_gen = {}
+        self._bridge_epoch = 0
+        self._bridge_lock = threading.Lock()
 
     def audit(self, action, target, ok):
         with self.event_lock:
@@ -132,14 +133,238 @@ class Console:
     def target(self, name):
         return next((t for t in self.agent.targets if t['name'] == name), None)
 
+    def evict_bridge_cache(self, name=None):
+        with self._bridge_lock:
+            if name is None:
+                self._bridge_epoch += 1
+                self._bridge_cache.clear()
+            else:
+                self._bridge_gen[name] = self._bridge_gen.get(name, 0) + 1
+                self._bridge_cache.pop(name, None)
+
+    def _cached_endpoint(self, name):
+        with self._bridge_lock:
+            return self._bridge_cache.get(name)
+
+    def _get_or_resolve_endpoint(self, target):
+        name = target['name']
+        with self._bridge_lock:
+            hit = self._bridge_cache.get(name)
+            if hit is not None:
+                return hit
+            epoch = self._bridge_epoch
+            gen = self._bridge_gen.get(name, 0)
+        endpoint = self.resolve_bridge_endpoint(target)
+        with self._bridge_lock:
+            if self._bridge_epoch == epoch and self._bridge_gen.get(name, 0) == gen and name not in self._bridge_cache:
+                self._bridge_cache[name] = endpoint
+            return self._bridge_cache.get(name, endpoint)
+
+    def resolve_bridge_endpoint(self, target):
+        try:
+            cid = self.agent.compose(target, 'ps', '-q', 'bridge').strip()
+        except Exception:
+            raise ValueError('Bridge container is unavailable') from None
+        if not cid or '\n' in cid:
+            raise ValueError('Bridge container is not running')
+        try:
+            inspect_raw = self.agent.run(['docker', 'inspect', '--format', '{{json .}}', cid])
+            info = json.loads(inspect_raw)
+        except Exception:
+            raise ValueError('Bridge container is unavailable') from None
+        if isinstance(info, list):
+            info = info[0] if info else {}
+        if not isinstance(info, dict) or not (info.get('State') or {}).get('Running'):
+            raise ValueError('Bridge container is not running')
+
+        env = {}
+        for item in (info.get('Config') or {}).get('Env') or []:
+            if isinstance(item, str) and '=' in item:
+                k, v = item.split('=', 1)
+                env[k] = v
+        mirasim_config = env.get('MIRASIM_CONFIG') or '/data/config.json'
+
+        mount_src = None
+        for mnt in info.get('Mounts') or []:
+            if isinstance(mnt, dict) and mnt.get('Destination') == '/data' and mnt.get('Source'):
+                mount_src = Path(mnt['Source'])
+                break
+        host_cfg_dir = None
+        if mount_src is not None:
+            try:
+                rel = PurePosixPath(mirasim_config).parent.relative_to(PurePosixPath('/data'))
+                host_cfg_dir = mount_src.joinpath(*rel.parts) if rel.parts else mount_src
+            except ValueError:
+                host_cfg_dir = None
+
+        port = None
+        if env.get('MIRASIM_LISTEN_PORT'):
+            try:
+                parsed_port = int(env['MIRASIM_LISTEN_PORT'])
+                if 1 <= parsed_port <= 65535:
+                    port = parsed_port
+            except ValueError:
+                port = None
+        if port is None and host_cfg_dir is not None:
+            try:
+                cfg_data = json.loads((host_cfg_dir / 'config.json').read_text(encoding='utf-8'))
+                cfg_port = (cfg_data.get('listen') or {}).get('port')
+                if isinstance(cfg_port, int) and 1 <= cfg_port <= 65535:
+                    port = cfg_port
+            except (OSError, ValueError, AttributeError):
+                pass
+        if port is None:
+            port = 8787
+
+        network_mode = (info.get('HostConfig') or {}).get('NetworkMode') or ''
+        listen_host = env.get('MIRASIM_LISTEN_HOST') or ''
+        net_settings = info.get('NetworkSettings') or {}
+        if network_mode == 'host':
+            host = listen_host if listen_host not in ('0.0.0.0', '::', '') else '127.0.0.1'
+        else:
+            published = None
+            ports_map = net_settings.get('Ports') or {}
+            bindings = ports_map.get(f'{port}/tcp') or []
+            if isinstance(bindings, list):
+                for binding in bindings:
+                    if isinstance(binding, dict) and binding.get('HostIp') == '127.0.0.1' and binding.get('HostPort'):
+                        try:
+                            published = ('127.0.0.1', int(binding['HostPort']))
+                            break
+                        except ValueError:
+                            pass
+            if published:
+                host, port = published
+            else:
+                networks = net_settings.get('Networks') or {}
+                host = None
+                if isinstance(networks.get('upstream'), dict) and networks['upstream'].get('IPAddress'):
+                    host = networks['upstream']['IPAddress']
+                if not host:
+                    for net_name, net_info in networks.items():
+                        if 'upstream' in net_name and isinstance(net_info, dict) and net_info.get('IPAddress'):
+                            host = net_info['IPAddress']
+                            break
+                if not host:
+                    for net_info in networks.values():
+                        if isinstance(net_info, dict) and net_info.get('IPAddress'):
+                            host = net_info['IPAddress']
+                            break
+                if not host:
+                    raise ValueError('Bridge container network address unavailable')
+
+        panel_key = None
+        if host_cfg_dir is not None:
+            try:
+                candidate = (host_cfg_dir / '.panel-key').read_text(encoding='utf-8').strip()
+                if candidate:
+                    panel_key = candidate
+            except OSError:
+                pass
+        if not panel_key:
+            node_script = (
+                "const fs=require('fs'),p=require('path'),c=require('crypto');"
+                "const f=process.env.MIRASIM_CONFIG||'/data/config.json';"
+                "const k=path.join(path.dirname(f),'.panel-key');"
+                "try{fs.writeFileSync(k,c.randomBytes(32).toString('hex')+'\\n',{flag:'wx',mode:0o600})}"
+                "catch(e){if(e.code!=='EEXIST')throw e}"
+                "console.log(fs.readFileSync(k,'utf8').trim())"
+            )
+            try:
+                panel_key = self.agent.compose(target, 'exec', '-T', 'bridge', 'node', '-e', node_script, timeout=15).strip()
+            except Exception:
+                raise ValueError('Bridge panel key unavailable') from None
+        if not panel_key:
+            raise ValueError('Bridge panel key unavailable')
+        return {'host': host, 'port': port, 'panel_key': panel_key, 'ops': None, 'read_ops': None, 'ops_probed': False}
+
+    def _post_bridge(self, endpoint, operation, data):
+        body = json.dumps(data).encode('utf-8')
+        conn = http.client.HTTPConnection(endpoint['host'], endpoint['port'], timeout=45)
+        try:
+            conn.request(
+                'POST',
+                '/__panel/' + operation,
+                body=body,
+                headers={
+                    'Content-Type': 'application/json',
+                    'X-Panel-Key': endpoint['panel_key'],
+                    'Content-Length': str(len(body)),
+                },
+            )
+            res = conn.getresponse()
+            raw = res.read(MAX_BRIDGE_RESPONSE_BYTES + 1)
+        finally:
+            conn.close()
+        if len(raw) > MAX_BRIDGE_RESPONSE_BYTES:
+            raise ValueError('Bridge response too large')
+        return res.status, raw
+
+    def _fetch_ops(self, endpoint):
+        status, raw = self._post_bridge(endpoint, '_ops', {})
+        if status == 403:
+            raise _BridgeAuthError()
+        if status == 200:
+            try:
+                parsed = json.loads(raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                return None, None
+            if isinstance(parsed, dict) and isinstance(parsed.get('operations'), list):
+                ops = {x for x in parsed['operations'] if isinstance(x, str)}
+                read_ops = {x for x in parsed.get('read_operations', []) if isinstance(x, str)}
+                return ops, read_ops
+        return None, None
+
     def bridge(self, target, operation, data=None):
         if target is None:
             raise ValueError('Unknown target')
-        argv = ['docker', 'compose', '--project-directory', str(self.agent.project)]
-        if target.get('env_file'):
-            argv += ['--env-file', str(self.agent.project / target['env_file'])]
-        argv += ['-f', str(self.agent.project / target['compose_file']), 'exec', '-T', 'bridge', 'node', '/app/scripts/panel-bridge.js']
-        return self.run_input(argv, {'operation': operation, 'data': data or {}})
+        payload = {} if data is None else data
+        if self._bridge_call is not None:
+            return self._bridge_call(target, operation, payload)
+        name = target['name']
+        for attempt in range(2):
+            endpoint = self._get_or_resolve_endpoint(target)
+            try:
+                if not endpoint.get('ops_probed'):
+                    ops, read_ops = self._fetch_ops(endpoint)
+                    with self._bridge_lock:
+                        cached = self._bridge_cache.get(name)
+                        if cached is endpoint:
+                            cached['ops'] = ops
+                            cached['read_ops'] = read_ops
+                            cached['ops_probed'] = True
+                if endpoint.get('ops') is not None and operation not in endpoint['ops'] and operation not in HOST_INTERNAL_OPS:
+                    raise ValueError('Unknown operation')
+                status, raw = self._post_bridge(endpoint, operation, payload)
+            except _BridgeAuthError:
+                self.evict_bridge_cache(name)
+                if attempt == 0:
+                    continue
+                raise ValueError('Bridge panel key rejected') from None
+            except TimeoutError:
+                self.evict_bridge_cache(name)
+                raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
+            except (OSError, http.client.HTTPException):
+                self.evict_bridge_cache(name)
+                if attempt == 0:
+                    continue
+                raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
+            if status == 403:
+                self.evict_bridge_cache(name)
+                if attempt == 0:
+                    continue
+                raise ValueError('Bridge panel key rejected')
+            try:
+                parsed = json.loads(raw.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
+            if status == 200:
+                return parsed
+            if status == 400:
+                error = parsed.get('error') if isinstance(parsed, dict) else None
+                if isinstance(error, str) and 0 < len(error) <= 240:
+                    raise ValueError(error)
+            raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge')
 
     def topology(self):
         main = self.target('main')
@@ -214,12 +439,13 @@ class Console:
         self.persist(Path(self.agent.cfg['_config_file']), {k: v for k, v in next_cfg.items() if not k.startswith('_')})
         self.agent.cfg.update(next_cfg)
         self.agent.targets = next_cfg['targets']
+        self.evict_bridge_cache(profile)
         self.agent.compose(target, 'up', '-d', '--no-build', '--pull', 'never', 'bridge')
         return {'started': True, 'target': profile, 'message': 'Container started; verify scheduling in Accounts'}
 
     def call(self, body):
         op, name, data = body.get('operation'), body.get('target', 'main'), body.get('data', {})
-        if not isinstance(data, dict) or not isinstance(name, str):
+        if not isinstance(data, dict) or not isinstance(name, str) or not isinstance(op, str):
             raise ValueError('Invalid request')
         if op == 'targets':
             return [{'name': t['name']} for t in self.agent.targets]
@@ -255,12 +481,26 @@ class Console:
                 self.agent.lock.release()
         if op in ('deploy', 'rollback'):
             accepted = self.agent.start(recover=op == 'rollback')
+            if accepted:
+                self.evict_bridge_cache()
             # Acceptance is not completion; the durable deployment journal owns the result.
             self.audit(op + '/requested', 'all', accepted)
             return {'accepted': accepted, **self.agent.status()}
-        if op not in OPERATIONS | {'start', 'stop', 'attach'}:
-            raise ValueError('Unknown operation')
-        readonly = op in READ_OPERATIONS or (op in ('codex', 'window-keeper') and data.get('enabled') is None)
+        if op not in ('start', 'stop', 'attach'):
+            if op in HOST_INTERNAL_OPS or not OP_RE.fullmatch(op) or '..' in op or '//' in op or op.endswith('/'):
+                raise ValueError('Unknown operation')
+            if op in ('login/start', 'login/complete', 'login/status', 'login/cancel', 'account/import', 'profiles') and name != 'main':
+                raise ValueError('Add profiles through the main account')
+            target = self.target(name)
+            if target is None:
+                raise ValueError('Unknown target')
+            cached = self._cached_endpoint(name)
+            if cached and cached.get('ops') is not None and op not in cached['ops']:
+                raise ValueError('Unknown operation')
+            read_ops = cached['read_ops'] if (cached and cached.get('read_ops') is not None) else FALLBACK_READ_OPS
+        else:
+            read_ops = FALLBACK_READ_OPS
+        readonly = op in read_ops or (op in ('codex', 'window-keeper') and data.get('enabled') is None)
         # Refreshes do not change host topology: they must not compete with OAuth
         # completion for the deployment mutex. Mutations remain serialized.
         acquired = False
@@ -277,6 +517,7 @@ class Console:
                 target = self.target(name)
                 if not target:
                     raise ValueError('Unknown target')
+                self.evict_bridge_cache(name)
                 if op == 'start':
                     self.agent.compose(target, 'up', '-d', '--no-build', '--pull', 'never', 'bridge')
                 else:
@@ -299,13 +540,13 @@ class Console:
                 self.agent.lock.release()
 
 
-def handler(agent, token, fallback, persist):
+def handler(agent, token, fallback, persist, bridge_call=None):
     panel = agent.cfg['panel']
     origin = panel['origin']
     parsed = urlsplit(origin)
     if parsed.scheme != 'https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
         raise ValueError('Panel origin must be an HTTPS origin without a path')
-    console = Console(agent, persist)
+    console = Console(agent, persist, bridge_call=bridge_call)
     failures, auth_lock = [], threading.Lock()
 
     class Handler(fallback):

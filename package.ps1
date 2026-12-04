@@ -23,11 +23,11 @@ $sourceFiles = @(
     'Dockerfile', '.dockerignore', 'compose.yaml', 'compose.host.yaml', '.env.example', 'DOCKER.md',
     'scripts/prepare-container.js', 'scripts/container-config.js', 'scripts/healthcheck.js', 'tests/container.test.js', 'SUB2API-PLUGIN.md',
     'tests/model-sync.test.js', 'docs/archive/UPGRADE-0.4.3.md', 'UPGRADE-0.5.0.md', 'ACCOUNTS.md',
-    'lib/login.js', 'lib/quota.js', 'lib/sse.js', 'lib/panel.js', 'scripts/account-login.js', 'scripts/panel-bridge.js', 'compose.profile.yaml', 'compose.profile.host.yaml',
+    'lib/login.js', 'lib/quota.js', 'lib/sse.js', 'lib/panel.js', 'scripts/account-login.js', 'compose.profile.yaml', 'compose.profile.host.yaml',
     'tests/accounts-quota.test.js', 'tests/model-latency.test.js',
     'scripts/deploy-agent.py', 'tests/test_network_deploy.py', 'NETWORK-DEPLOY.md', '.github/workflows/publish.yml',
     'scripts/issue-deploy-command.py', '.github/workflows/remote-deploy.yml', 'REMOTE-CONTROL.md', 'PANEL.md',
-    'scripts/panel-host.py', 'scripts/install-panel.py', 'web/index.html', 'web/app.js', 'web/style.css', 'web/tokens.css', 'web/modal.js', 'web/undo.js', 'web/icon.png',
+    'scripts/panel-host.py', 'scripts/install-panel.py', 'web/index.html', 'web/app.js', 'web/state.js', 'web/dom.js', 'web/icons.js', 'web/api.js', 'web/theme.js', 'web/filters.js', 'web/overview.js', 'web/accounts.js', 'web/models.js', 'web/usage.js', 'web/logs.js', 'web/release.js', 'web/palette.js', 'web/style.css', 'web/tokens.css', 'web/modal.js', 'web/undo.js', 'web/icon.png',
     'tests/panel.test.js', 'tests/panel-assets.test.js', 'tests/test_panel_host.py', 'tests/sse-failures.test.js', 'STREAM-TROUBLESHOOTING.md', 'HERMES.md',
     'CODEX.md', 'VERIFY.md', 'tests/identity-fallback.test.js', 'tests/codex-account.test.js',
     'tests/hosted-accounts.test.js', 'docs/archive/UPGRADE-0.8.0.md', 'tests/web-panel.test.js', 'scripts/verify-package.py', 'RECOVERY.md', 'tests/test_release_source.py', 'UPDATE-TROUBLESHOOTING.md',
@@ -38,7 +38,9 @@ $sourceFiles = @(
     'tests/design-tokens.test.js', 'tests/a11y-static.test.js', 'tests/reauth.test.js', 'tests/mirasim-adapters.test.js',
     'tests/local-only.test.js', 'SPACE-BACKEND.md', 'tests/space-backend.test.js', 'lib/space-messages.js', 'lib/space-gateway.js', 'tests/official-wire-format.test.js', 'tests/helpers/official-core.js', 'lib/vendor/cc.wasm', 'LOCAL-ONLY.md', 'tests/no-duplicate-definitions.test.js',
     'tests/docker-context.test.js',
-    'tests/docker-context.test.js'
+    'lib/config.js', 'lib/log.js', 'lib/models.js', 'lib/session-backend.js',
+    'lib/clients.js', 'lib/sub2api.js', 'lib/accounts.js', 'lib/proxy.js', 'lib/cli.js',
+    'tests/architecture-acyclic.test.js', 'tests/panel-bugs.test.js', 'scripts/benchmark-proxy.js'
 )
 
 function Get-ByteHash([byte[]]$Bytes) {

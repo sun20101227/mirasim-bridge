@@ -20,6 +20,15 @@ lib/**
 !lib/space-credit.js
 !lib/space-gateway.js
 !lib/space-messages.js
+!lib/config.js
+!lib/log.js
+!lib/models.js
+!lib/session-backend.js
+!lib/clients.js
+!lib/sub2api.js
+!lib/accounts.js
+!lib/proxy.js
+!lib/cli.js
 !lib/vendor/
 !lib/vendor/**
 !scripts/
@@ -30,7 +39,6 @@ scripts/**
 !scripts/container-config.js
 !scripts/healthcheck.js
 !scripts/account-login.js
-!scripts/panel-bridge.js
 !scripts/deploy-agent.py
 !scripts/panel-host.py
 !scripts/install-panel.py

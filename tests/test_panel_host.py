@@ -1,10 +1,16 @@
 import importlib.util
 import json
-from pathlib import Path
-from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 import threading
+import time
 import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
 import test_network_deploy as fixtures
 m = fixtures.m
@@ -25,7 +31,11 @@ class PanelHostTests(unittest.TestCase):
         self.fixture.tearDown()
 
     def test_http_origin_auth_and_no_arbitrary_commands(self):
-        cls = p.handler(self.agent, 'a' * 64, m.handler(self.agent, 'b' * 64), m.atomic_json)
+        def reject_unknown(target, op, data):
+            if op == 'shell':
+                raise ValueError('未知管理操作')
+            return {'ok': True}
+        cls = p.handler(self.agent, 'a' * 64, m.handler(self.agent, 'b' * 64), m.atomic_json, bridge_call=reject_unknown)
         server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
         thread = threading.Thread(target=server.serve_forever); thread.start()
         def call(data, origin='https://panel.example', key='a' * 64):
@@ -37,6 +47,9 @@ class PanelHostTests(unittest.TestCase):
             self.assertEqual(call({'operation': 'targets'}, key='b' * 64)[0], 401)
             self.assertEqual(call({'operation': 'deploy'}, origin='https://evil.test')[0], 403)
             self.assertEqual(call({'operation': 'shell', 'data': {'cmd': 'id'}})[0], 400)
+            self.assertEqual(call({'operation': '../etc', 'data': {}})[0], 400)
+            self.assertEqual(call({'operation': '_ops', 'data': {}})[0], 400)
+            self.assertEqual(call({'operation': 'profile/info', 'data': {'profile': 'second'}})[0], 400)
             self.assertFalse(self.fixture.calls)
         finally:
             server.shutdown(); server.server_close(); thread.join()
@@ -85,7 +98,7 @@ class PanelHostTests(unittest.TestCase):
     def test_failed_recovery_keeps_diagnostics_readable_but_blocks_mutations(self):
         self.agent.save(phase='rollback_failed')
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append(data) or {'ok': True})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {'ok': True})
         for op in ['status', 'summary', 'models', 'profiles', 'groups', 'accounts', 'logs']:
             self.assertTrue(console.call({'operation': op})['ok'])
         self.assertEqual(len(calls), 7)
@@ -101,19 +114,18 @@ class PanelHostTests(unittest.TestCase):
 
     def test_github_is_forwarded_without_replacing_the_provider(self):
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append(data) or {})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {})
         console.call({'operation': 'login/start', 'data': {'hosted': True, 'profile': 'github-account', 'provider': 'github'}})
-        self.assertEqual(calls[0]['data']['provider'], 'github')
+        self.assertEqual(calls[0][2]['provider'], 'github')
 
     def test_import_uses_main_topology_mutation_lock_and_safe_audit(self):
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append((argv, data)) or {'saved': True})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {'saved': True})
         console.topology = lambda: ({}, 'sub2-default')
         data = {'profile': 'imported', 'hosted': False, 'port': 9000, 'credential': {'access_token': 'PRIVATE'}}
         self.assertTrue(console.call({'operation': 'account/import', 'data': data})['saved'])
-        self.assertEqual(calls[0][1]['data']['public_base_url'], 'http://mirasim-imported:8787')
+        self.assertEqual(calls[0][2]['public_base_url'], 'http://mirasim-imported:8787')
         self.assertNotIn('PRIVATE', json.dumps(console.events))
-        self.assertNotIn('PRIVATE', ' '.join(calls[0][0]))
         with self.assertRaisesRegex(ValueError, 'main account'):
             console.call({'operation': 'account/import', 'target': 'second', 'data': data})
         self.agent.lock.acquire()
@@ -125,11 +137,11 @@ class PanelHostTests(unittest.TestCase):
 
     def test_usage_read_is_available_during_deployment_and_pricing_is_a_mutation(self):
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append(data) or {'ok': True})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {'ok': True})
         self.agent.lock.acquire()
         try:
             self.assertTrue(console.call({'operation': 'usage', 'data': {'account': 'second', 'days': 7}})['ok'])
-            self.assertEqual(calls[0]['data']['account'], 'second')
+            self.assertEqual(calls[0][2]['account'], 'second')
             with self.assertRaises(ValueError):
                 console.call({'operation': 'usage/pricing', 'data': {'model': 'test', 'rates': {}}})
         finally:
@@ -151,48 +163,58 @@ class PanelHostTests(unittest.TestCase):
             installer.prepare_recovery(self.agent)
 
     def test_reauth_state_is_a_read_and_reaches_the_bridge(self):
-        # The login-status card is filled by this op. A host allowlist that omits it
-        # surfaces "Unknown operation" in the console instead of the account state.
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append(data) or {'needs_reauth': False})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {'needs_reauth': False})
         self.agent.lock.acquire()
         try:
             result = console.call({'operation': 'reauth', 'data': {'account': 'main'}})
         finally:
             self.agent.lock.release()
         self.assertEqual(result, {'needs_reauth': False})
-        self.assertEqual(calls[0]['operation'], 'reauth', 'forwarded to the bridge, not answered on the host')
+        self.assertEqual(calls[0][1], 'reauth', 'forwarded to the bridge, not answered on the host')
         self.assertFalse(self.agent.lock.locked(), 'a read must never hold the mutation mutex')
 
-    def test_every_console_operation_survives_the_host_and_container_allowlists(self):
-        # Both allowlists are hand-maintained; when one falls behind, the console shows
-        # a generic "Unknown operation" for a feature that exists. The source of truth is
-        # what the browser actually calls, cross-checked against lib/panel.js so a
-        # renamed op cannot slip through unnoticed.
-        import re
+    def test_single_source_of_truth_removes_duplicate_allowlist_and_panel_bridge(self):
         root = Path(__file__).parents[1]
-        panel_ops = set(re.findall(r"operation === '([^']+)'", (root / 'lib/panel.js').read_text(encoding='utf-8')))
-        browser_ops = set(re.findall(r"api\('([a-z][a-z/-]*)'", (root / 'web/app.js').read_text(encoding='utf-8')))
+        self.assertFalse(hasattr(p, 'OPERATIONS'), 'panel-host.py must not maintain a duplicate OPERATIONS allowlist')
+        self.assertFalse(hasattr(p, 'READ_OPERATIONS'), 'panel-host.py must not maintain a duplicate READ_OPERATIONS allowlist')
+        self.assertFalse(hasattr(p, 'command_input'), 'panel-host.py must not shell out via command_input')
+        host_src = (root / 'scripts/panel-host.py').read_text(encoding='utf-8')
+        self.assertNotIn('panel-bridge.js', host_src)
+        self.assertNotIn('import subprocess', host_src)
+        self.assertNotIn('subprocess.run', host_src)
+        self.assertFalse((root / 'scripts/panel-bridge.js').exists(), 'scripts/panel-bridge.js should be removed')
+
+        panel_src = (root / 'lib/panel.js').read_text(encoding='utf-8')
+        panel_ops = set(re.findall(r"operation === '([^']+)'", panel_src))
+        browser_ops = set()
+        for js_file in (root / 'web').glob('*.js'):
+            browser_ops.update(re.findall(r"api\('([a-z][a-z/-]*)'", js_file.read_text(encoding='utf-8')))
         self.assertTrue(panel_ops and browser_ops, 'sanity: operation names were parsed')
         console_ops = browser_ops & panel_ops
-        self.assertIn('reauth', console_ops, 'sanity: the login-status card is a console feature')
-        # profile/info is host-internal (Console.attach calls self.bridge directly, never
-        # the browser-facing allowlist), so it is deliberately absent from OPERATIONS.
+        self.assertIn('reauth', console_ops)
         self.assertNotIn('profile/info', browser_ops)
-        missing_host = console_ops - p.OPERATIONS
-        self.assertEqual(missing_host, set(), 'panel-host.py OPERATIONS is missing ' + repr(sorted(missing_host)))
-        adapter = (root / 'scripts/panel-bridge.js').read_text(encoding='utf-8')
-        allowed = set(re.findall(r"'([a-z][a-z/-]*)'", adapter.split('].includes(data.operation)')[0].split('if (![')[1]))
-        missing_container = console_ops - allowed
-        self.assertEqual(missing_container, set(), 'panel-bridge.js allowlist is missing ' + repr(sorted(missing_container)))
+        self.assertEqual(console_ops - (panel_ops - p.HOST_INTERNAL_OPS), set())
+
+        if shutil.which('node'):
+            out = subprocess.check_output(
+                ['node', '-e', "const p = require('./lib/panel'); console.log(JSON.stringify({ops: p.OPERATIONS, read: p.READ_OPS}));"],
+                cwd=str(root),
+                text=True,
+            )
+            meta = json.loads(out)
+            self.assertEqual(set(meta['ops']), panel_ops - p.HOST_INTERNAL_OPS)
+            self.assertEqual(console_ops - set(meta['ops']), set())
+            self.assertNotIn('profile/info', meta['ops'])
+            self.assertEqual(set(meta['read']), p.FALLBACK_READ_OPS)
 
     def test_background_read_does_not_block_oauth_completion_or_release_mutation_lock(self):
         reading, finish = threading.Event(), threading.Event()
-        def bridge(args, data):
-            if data['operation'] == 'summary':
+        def bridge(target, op, data):
+            if op == 'summary':
                 reading.set(); finish.wait(3)
             return {'stage': 'saved'}
-        console = p.Console(self.agent, m.atomic_json, run_input=bridge)
+        console = p.Console(self.agent, m.atomic_json, bridge_call=bridge)
         thread = threading.Thread(target=lambda: console.call({'operation': 'summary'}))
         thread.start()
         try:
@@ -210,12 +232,12 @@ class PanelHostTests(unittest.TestCase):
         finally:
             finish.set(); thread.join(3)
 
-    def test_bridge_input_uses_stdin_and_only_selected_target(self):
+    def test_bridge_call_forwards_payload_and_checks_target(self):
         calls = []
-        console = p.Console(self.agent, m.atomic_json, run_input=lambda argv, data: calls.append((argv, data)) or {})
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {})
         console.call({'operation': 'login/complete', 'data': {'id': 'abc', 'code': '123456'}})
-        self.assertNotIn('123456', ' '.join(calls[0][0]))
-        self.assertEqual(calls[0][1]['data']['code'], '123456')
+        self.assertEqual(calls[0][1], 'login/complete')
+        self.assertEqual(calls[0][2]['code'], '123456')
         with self.assertRaises(ValueError):
             console.call({'operation': 'status', 'target': '../bad'})
         self.agent.lock.acquire()
@@ -247,3 +269,420 @@ class PanelHostTests(unittest.TestCase):
         for value in ['../bad', 'main', 'bad\n', None]:
             with self.assertRaises(ValueError):
                 console.login_options({'profile': value})
+
+    def test_endpoint_discovery_topologies_and_mounted_panel_key(self):
+        data_dir = self.fixture.root / 'volume_data'
+        profile_dir = data_dir / 'profiles' / 'second'
+        profile_dir.mkdir(parents=True)
+        main_key = '1' * 64
+        prof_key = '2' * 64
+        (data_dir / '.panel-key').write_text(main_key + '\n', encoding='utf-8')
+        (profile_dir / '.panel-key').write_text(prof_key + '\n', encoding='utf-8')
+        (profile_dir / 'config.json').write_text(json.dumps({'listen': {'port': 8799}}), encoding='utf-8')
+
+        inspect_payload = {}
+        exec_key = '3' * 64
+        def fake_run(args, timeout=180):
+            self.fixture.calls.append(args)
+            if args[:2] == ['docker', 'compose'] and args[-3:] == ['ps', '-q', 'bridge']:
+                return 'c' * 64
+            if args[:2] == ['docker', 'inspect']:
+                return json.dumps(inspect_payload)
+            if args[:2] == ['docker', 'compose'] and 'exec' in args:
+                return exec_key
+            return ''
+        self.agent.run = fake_run
+        console = p.Console(self.agent, m.atomic_json)
+
+        # 1. Standard bridge network with profile MIRASIM_CONFIG and mounted /data
+        inspect_payload = {
+            'State': {'Running': True},
+            'Config': {'Env': ['MIRASIM_CONFIG=/data/profiles/second/config.json']},
+            'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+            'HostConfig': {'NetworkMode': 'mirasim-bridge_upstream'},
+            'NetworkSettings': {'Ports': {}, 'Networks': {
+                'mirasim-bridge_egress': {'IPAddress': '172.19.0.4'},
+                'mirasim-bridge_upstream': {'IPAddress': '172.18.0.9'},
+            }},
+        }
+        ep = console.resolve_bridge_endpoint({'name': 'second', 'compose_file': 'compose.profile.yaml'})
+        self.assertEqual((ep['host'], ep['port'], ep['panel_key']), ('172.18.0.9', 8799, prof_key))
+        self.assertFalse(any('exec' in c for c in self.fixture.calls), 'mounted .panel-key avoids docker exec')
+
+        # 2. Host network mode with 0.0.0.0 bind -> 127.0.0.1 and env listen port
+        self.fixture.calls.clear()
+        inspect_payload = {
+            'State': {'Running': True},
+            'Config': {'Env': ['MIRASIM_CONFIG=/data/config.json', 'MIRASIM_LISTEN_HOST=0.0.0.0', 'MIRASIM_LISTEN_PORT=9123']},
+            'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+            'HostConfig': {'NetworkMode': 'host'},
+            'NetworkSettings': {'Ports': {}, 'Networks': {}},
+        }
+        ep = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.assertEqual((ep['host'], ep['port'], ep['panel_key']), ('127.0.0.1', 9123, main_key))
+
+        # 3. Published loopback port on bridge network
+        inspect_payload = {
+            'State': {'Running': True},
+            'Config': {'Env': ['MIRASIM_CONFIG=/data/config.json']},
+            'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+            'HostConfig': {'NetworkMode': 'bridge'},
+            'NetworkSettings': {'Ports': {'8787/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '18787'}]}, 'Networks': {'bridge': {'IPAddress': '172.17.0.2'}}},
+        }
+        ep = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.assertEqual((ep['host'], ep['port'], ep['panel_key']), ('127.0.0.1', 18787, main_key))
+
+        # 4. Fallback docker compose exec when .panel-key is not locally readable
+        (data_dir / '.panel-key').unlink()
+        ep = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.assertEqual(ep['panel_key'], exec_key)
+        self.assertTrue(any('exec' in c for c in self.fixture.calls))
+
+        # 5. Stopped or missing container fails cleanly
+        inspect_payload['State']['Running'] = False
+        with self.assertRaisesRegex(ValueError, 'not running'):
+            console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.agent.run = lambda *_, **__: ''
+        with self.assertRaisesRegex(ValueError, 'not running'):
+            console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+
+    def test_local_http_forwarding_ops_metadata_and_unknown_op_rejection(self):
+        data_dir = self.fixture.root / 'http_data'
+        data_dir.mkdir()
+        panel_key = 'a' * 64
+        (data_dir / '.panel-key').write_text(panel_key + '\n', encoding='utf-8')
+        seen = []
+
+        class MockBridgeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                payload = json.loads(self.rfile.read(length) or b'{}')
+                if self.headers.get('X-Panel-Key') != panel_key:
+                    self.send_response(403); self.end_headers()
+                    return self.wfile.write(b'{"error":"forbidden"}')
+                op = self.path.removeprefix('/__panel/')
+                seen.append((op, payload))
+                if op == '_ops':
+                    out = {'ok': True, 'operations': ['summary', 'status', 'settings'], 'read_operations': ['summary', 'status']}
+                    code = 200
+                elif op == 'summary':
+                    out = {'account_name': 'mira-main'}
+                    code = 200
+                elif op == 'profile/info':
+                    out = {'port': 8787, 'public_base_url': 'http://mirasim-second:8787'}
+                    code = 200
+                elif op == 'settings':
+                    out = {'error': '并发参数无效'}
+                    code = 400
+                else:
+                    out = {'error': '未知管理操作'}
+                    code = 400
+                raw = json.dumps(out).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        bridge = ThreadingHTTPServer(('127.0.0.1', 0), MockBridgeHandler)
+        bt = threading.Thread(target=bridge.serve_forever); bt.start()
+        try:
+            def fake_run(args, timeout=180):
+                self.fixture.calls.append(args)
+                if args[:2] == ['docker', 'compose'] and args[-3:] == ['ps', '-q', 'bridge']:
+                    return 'd' * 64
+                if args[:2] == ['docker', 'inspect']:
+                    return json.dumps({
+                        'State': {'Running': True},
+                        'Config': {'Env': ['MIRASIM_CONFIG=/data/config.json', f'MIRASIM_LISTEN_PORT={bridge.server_port}']},
+                        'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+                        'HostConfig': {'NetworkMode': 'host'},
+                        'NetworkSettings': {},
+                    })
+                return ''
+            self.agent.run = fake_run
+            self.agent.cfg['_config_file'] = str(self.fixture.root / 'agent.json')
+            console = p.Console(self.agent, m.atomic_json)
+
+            # First call discovers endpoint + fetches /__panel/_ops + posts /__panel/summary
+            res1 = console.call({'operation': 'summary'})
+            self.assertEqual(res1, {'account_name': 'mira-main'})
+            self.assertEqual([s[0] for s in seen], ['_ops', 'summary'])
+            docker_calls_after_first = len(self.fixture.calls)
+
+            # Second call hits cached endpoint and cached _ops (0 docker calls, 0 _ops calls)
+            res2 = console.call({'operation': 'summary'})
+            self.assertEqual(res2, {'account_name': 'mira-main'})
+            self.assertEqual(len(self.fixture.calls), docker_calls_after_first)
+            self.assertEqual([s[0] for s in seen], ['_ops', 'summary', 'summary'])
+
+            # Unknown op is rejected using cached _ops without hitting Docker or HTTP
+            with self.assertRaisesRegex(ValueError, 'Unknown operation'):
+                console.call({'operation': 'shell', 'data': {'cmd': 'id'}})
+            self.assertEqual(len(self.fixture.calls), docker_calls_after_first)
+            self.assertEqual(len(seen), 3)
+
+            # 400 JSON {"error": ...} surfaces public message
+            with self.assertRaisesRegex(ValueError, '并发参数无效'):
+                console.call({'operation': 'settings', 'data': {'max_concurrency': 99}})
+
+            # profile/info is rejected from browser Console.call but allowed via Console.attach -> self.bridge
+            with self.assertRaisesRegex(ValueError, 'Unknown operation'):
+                console.call({'operation': 'profile/info', 'data': {'profile': 'second'}})
+            console.topology = lambda: ({'services': {'bridge': {'image': 'mirasim-bridge:local', 'volumes': [{'type': 'volume', 'source': 'data', 'target': '/data'}]}}, 'networks': {'upstream': {'name': 'sub2_default'}}, 'volumes': {'data': {'name': 'mirasim-bridge_data'}}}, 'sub2_default')
+            attached = console.call({'operation': 'attach', 'data': {'profile': 'second'}})
+            self.assertTrue(attached['started'])
+            self.assertEqual(seen[-1][0], 'profile/info')
+        finally:
+            bridge.shutdown(); bridge.server_close(); bt.join()
+
+    def test_403_key_rotation_and_connection_reset_evict_cache_and_retry_once(self):
+        data_dir = self.fixture.root / 'rot_data'
+        data_dir.mkdir()
+        key_file = data_dir / '.panel-key'
+        old_key, new_key = 'c' * 64, 'd' * 64
+        key_file.write_text(old_key + '\n', encoding='utf-8')
+        active_key = [old_key]
+        attempts = []
+
+        class RotatingHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                self.rfile.read(length)
+                presented = self.headers.get('X-Panel-Key')
+                attempts.append((self.path, presented))
+                if presented != active_key[0]:
+                    self.send_response(403); self.end_headers()
+                    return self.wfile.write(b'{"error":"forbidden"}')
+                if self.path == '/__panel/_ops':
+                    body = b'{"ok":true,"operations":["summary"],"read_operations":["summary"]}'
+                else:
+                    body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv1 = ThreadingHTTPServer(('127.0.0.1', 0), RotatingHandler)
+        t1 = threading.Thread(target=srv1.serve_forever); t1.start()
+        current_port = [srv1.server_port]
+        srv2 = None
+        t2 = None
+        try:
+            def fake_run(args, timeout=180):
+                if args[:2] == ['docker', 'compose'] and args[-3:] == ['ps', '-q', 'bridge']:
+                    return 'e' * 64
+                if args[:2] == ['docker', 'inspect']:
+                    return json.dumps({
+                        'State': {'Running': True},
+                        'Config': {'Env': ['MIRASIM_CONFIG=/data/config.json', f'MIRASIM_LISTEN_PORT={current_port[0]}']},
+                        'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+                        'HostConfig': {'NetworkMode': 'host'},
+                        'NetworkSettings': {},
+                    })
+                return ''
+            self.agent.run = fake_run
+            console = p.Console(self.agent, m.atomic_json)
+            self.assertEqual(console.call({'operation': 'summary'}), {'ok': True})
+
+            # Rotate key on server & disk while cache still holds old_key
+            active_key[0] = new_key
+            key_file.write_text(new_key + '\n', encoding='utf-8')
+            attempts.clear()
+            self.assertEqual(console.call({'operation': 'summary'}), {'ok': True})
+            self.assertEqual(attempts, [('/__panel/summary', old_key), ('/__panel/_ops', new_key), ('/__panel/summary', new_key)])
+
+            # Simulate container restart on a new port: stop srv1, start srv2
+            srv2 = ThreadingHTTPServer(('127.0.0.1', 0), RotatingHandler)
+            t2 = threading.Thread(target=srv2.serve_forever); t2.start()
+            srv1.shutdown(); srv1.server_close(); t1.join()
+            current_port[0] = srv2.server_port
+            attempts.clear()
+            self.assertEqual(console.call({'operation': 'summary'}), {'ok': True})
+            self.assertEqual(attempts, [('/__panel/_ops', new_key), ('/__panel/summary', new_key)])
+
+            # Persistent 403 stops after 1 retry
+            active_key[0] = 'f' * 64
+            attempts.clear()
+            with self.assertRaisesRegex(ValueError, 'panel key rejected'):
+                console.call({'operation': 'summary'})
+            self.assertEqual(len(attempts), 2)
+        finally:
+            try:
+                srv1.shutdown(); srv1.server_close(); t1.join()
+            except Exception:
+                pass
+            if srv2 is not None:
+                srv2.shutdown(); srv2.server_close(); t2.join()
+
+    def test_lifecycle_ops_evict_bridge_cache(self):
+        self.agent.targets = [
+            {'name': 'main', 'compose_file': 'compose.yaml'},
+            {'name': 'second', 'compose_file': 'compose.profile.yaml', 'env_file': '.env.second'},
+        ]
+        self.agent.start = lambda recover=False: True
+        console = p.Console(self.agent, m.atomic_json)
+
+        def seed():
+            with console._bridge_lock:
+                console._bridge_cache['main'] = {'host': '127.0.0.1', 'port': 8787, 'panel_key': 'a' * 64, 'ops': None, 'read_ops': None, 'ops_probed': True}
+                console._bridge_cache['second'] = {'host': '127.0.0.1', 'port': 8788, 'panel_key': 'b' * 64, 'ops': None, 'read_ops': None, 'ops_probed': True}
+
+        seed()
+        console.call({'operation': 'stop', 'target': 'main'})
+        self.assertNotIn('main', console._bridge_cache)
+        self.assertIn('second', console._bridge_cache)
+
+        seed()
+        console.call({'operation': 'start', 'target': 'main'})
+        self.assertNotIn('main', console._bridge_cache)
+        self.assertIn('second', console._bridge_cache)
+
+        seed()
+        console.call({'operation': 'deploy'})
+        self.assertEqual(console._bridge_cache, {})
+
+        seed()
+        console.call({'operation': 'rollback'})
+        self.assertEqual(console._bridge_cache, {})
+
+    @unittest.skipUnless(shutil.which('node'), 'Node needed to run real lib/panel.js server')
+    def test_real_node_panel_http_convergence(self):
+        root = Path(__file__).parents[1]
+        data_dir = self.fixture.root / 'node_bridge_data'
+        data_dir.mkdir()
+        prof_dir = data_dir / 'profiles' / 'second'
+        prof_dir.mkdir(parents=True)
+        (prof_dir / 'config.json').write_text(json.dumps({
+            'sub2api': {'public_base_url': 'http://mirasim-second:8787'},
+            'listen': {'port': 8787},
+        }), encoding='utf-8')
+        (prof_dir / 'setting.json').write_text('{}', encoding='utf-8')
+
+        cfg_path = data_dir / 'config.json'
+        key_path = data_dir / '.panel-key'
+        initial_key = '9' * 64
+        key_path.write_text(initial_key + '\n', encoding='utf-8')
+        disk_cfg = {
+            'backend': 'relay',
+            'listen': {'host': '127.0.0.1', 'port': 8787},
+            'bridge_secret': 'inf-secret',
+            'relay': {'setting_json': str(data_dir / 'setting.json')},
+            'sub2api': {'account_name': 'node-real-main', 'public_base_url': 'http://127.0.0.1:8787', 'group_ids': [1]},
+            'forward': {'max_concurrency': 2, 'kimi_max_concurrency': 1, 'replay_buffer_mb': 64},
+            'constraints': {'disabled_models': [], 'model_fallback': 'observe', 'kimi_default_effort': 'low', 'gpt_default_effort': 'high'},
+            'quota': {'enabled': False},
+            'membership': {'enabled': False},
+            'window_keeper': {'enabled': False},
+        }
+        cfg_path.write_text(json.dumps(disk_cfg, indent=2), encoding='utf-8')
+        (data_dir / 'setting.json').write_text('{}', encoding='utf-8')
+
+        node_script = (
+            "const http = require('node:http');"
+            "const b = require('./mirasim-bridge');"
+            "const panel = require('./lib/panel');"
+            "const cfg = b.deepMerge(b.deepMerge({}, b.DEFAULT_CONFIG), JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')));"
+            "cfg._config_path = process.argv[1];"
+            "const ctx = b.newAccountCtx('main');"
+            "const srv = http.createServer((req, res) => {"
+            "  if (req.url.startsWith('/__panel/')) return panel.handle(req, res, cfg, ctx);"
+            "  res.writeHead(404); res.end();"
+            "});"
+            "srv.listen(0, '127.0.0.1', () => console.log(JSON.stringify({ port: srv.address().port })));"
+        )
+        proc = subprocess.Popen(
+            ['node', '-e', node_script, str(cfg_path)],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = proc.stdout.readline().strip()
+            if not ready_line:
+                self.fail(f'Node server failed to start: {proc.stderr.read()}')
+            node_port = json.loads(ready_line)['port']
+
+            def fake_run(args, timeout=180):
+                if args[:2] == ['docker', 'compose'] and args[-3:] == ['ps', '-q', 'bridge']:
+                    return 'f' * 64
+                if args[:2] == ['docker', 'inspect']:
+                    return json.dumps({
+                        'State': {'Running': True},
+                        'Config': {'Env': ['MIRASIM_CONFIG=/data/config.json', f'MIRASIM_LISTEN_PORT={node_port}']},
+                        'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+                        'HostConfig': {'NetworkMode': 'host'},
+                        'NetworkSettings': {},
+                    })
+                return ''
+
+            self.agent.run = fake_run
+            console = p.Console(self.agent, m.atomic_json)
+
+            # Verify /__panel/_ops enforces POST + X-Panel-Key auth directly on lib/panel.js
+            c_bad = HTTPConnection('127.0.0.1', node_port, timeout=3)
+            c_bad.request('POST', '/__panel/_ops', '{}', {'Content-Type': 'application/json', 'X-Panel-Key': '0' * 64})
+            self.assertEqual(c_bad.getresponse().status, 403)
+            c_bad.close()
+
+            c_get = HTTPConnection('127.0.0.1', node_port, timeout=3)
+            c_get.request('GET', '/__panel/_ops', headers={'X-Panel-Key': initial_key})
+            self.assertEqual(c_get.getresponse().status, 405)
+            c_get.close()
+
+            c_ok = HTTPConnection('127.0.0.1', node_port, timeout=3)
+            c_ok.request('POST', '/__panel/_ops', '{}', {'Content-Type': 'application/json', 'X-Panel-Key': initial_key})
+            r_ok = c_ok.getresponse()
+            self.assertEqual(r_ok.status, 200)
+            ops_meta = json.loads(r_ok.read())
+            c_ok.close()
+            self.assertTrue(ops_meta['ok'])
+            self.assertIn('summary', ops_meta['operations'])
+            self.assertNotIn('profile/info', ops_meta['operations'])
+            self.assertEqual(set(ops_meta['read_operations']), p.FALLBACK_READ_OPS)
+
+            summary = console.call({'operation': 'summary'})
+            self.assertEqual(summary['account_name'], 'node-real-main')
+            self.assertIn('summary', console._bridge_cache['main']['ops'])
+            self.assertNotIn('profile/info', console._bridge_cache['main']['ops'])
+
+            # Mutation via Python HTTP -> real Node lib/panel.js -> disk config.json
+            saved = console.call({'operation': 'model', 'data': {'id': 'gpt-test', 'enabled': False}})
+            self.assertTrue(saved['saved'])
+            self.assertIn('gpt-test', json.loads(cfg_path.read_text(encoding='utf-8'))['constraints']['disabled_models'])
+
+            # Unknown op & host-internal op rejected without hitting Node
+            with self.assertRaisesRegex(ValueError, 'Unknown operation'):
+                console.call({'operation': 'shell'})
+            with self.assertRaisesRegex(ValueError, 'Unknown operation'):
+                console.call({'operation': 'profile/info', 'data': {'profile': 'second'}})
+
+            # Console.bridge('profile/info') still works against real lib/panel.js
+            info = console.bridge(console.target('main'), 'profile/info', {'profile': 'second'})
+            self.assertEqual(info['port'], 8787)
+
+            # Rotate .panel-key on disk with future mtime so Node stat-cache invalidates cleanly
+            rotated_key = '8' * 64
+            tmp_key = data_dir / '.panel-key.new'
+            tmp_key.write_text(rotated_key + '\n', encoding='utf-8')
+            future = time.time() + 5
+            os.utime(tmp_key, (future, future))
+            tmp_key.replace(key_path)
+
+            res_after_rotate = console.call({'operation': 'summary'})
+            self.assertEqual(res_after_rotate['account_name'], 'node-real-main')
+            self.assertEqual(console._bridge_cache['main']['panel_key'], rotated_key)
+        finally:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            proc.stderr.close()
