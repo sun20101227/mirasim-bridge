@@ -13,35 +13,34 @@ $dist = Join-Path $root 'dist'
 [System.IO.Directory]::CreateDirectory($dist) | Out-Null
 $version = (& node (Join-Path $root 'mirasim-bridge.js') --version).Trim()
 if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid project version' }
+$manifestData = [System.IO.File]::ReadAllText((Join-Path $root 'manifest.json')) | ConvertFrom-Json
+$webFiles = [System.Collections.Generic.List[string]]::new()
+$seenWeb = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($prop in $manifestData.panel_assets.PSObject.Properties) {
+    $webRel = 'web/' + $prop.Value[0]
+    if ($seenWeb.Add($webRel)) { $webFiles.Add($webRel) }
+}
+$docFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'docs') -Recurse -File -Filter '*.md' |
+    Sort-Object FullName |
+    ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
+$testFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -Recurse -File |
+    Where-Object {
+        $rel = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+        ($rel -match '\.(js|py)$') -and ($rel -notmatch '(^|/)(\.pytest_cache|__pycache__)/')
+    } |
+    Sort-Object FullName |
+    ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
 $sourceFiles = @(
-    'mirasim-bridge.js', 'config.example.json', 'install.sh',
-    'mirasim-bridge.service', 'README.md', 'DEPLOY.md', 'CHANGELOG.md', 'MULTI-MODEL.md',
-    'DESIGN.md', 'docs/archive/DESIGN.v3.md', '.gitignore', '.gitattributes', 'package.ps1', 'tests/bridge.test.js',
-    'lib/relay.js', 'lib/responses.js', 'lib/openai-messages.js', 'tests/relay.test.js', 'RELAY.md',
-    'THIRD-PARTY-NOTICES.md', 'licenses/cpa-plugin-mirasim.txt', 'licenses/CLIProxyAPI.txt', 'scripts/export-credential.js',
-    'scripts/deployment.js', 'tests/resilience.test.js', 'tests/deployment.test.js', 'AUDIT.md',
-    'Dockerfile', '.dockerignore', 'compose.yaml', 'compose.host.yaml', '.env.example', 'DOCKER.md',
-    'scripts/prepare-container.js', 'scripts/container-config.js', 'scripts/healthcheck.js', 'tests/container.test.js', 'SUB2API-PLUGIN.md',
-    'tests/model-sync.test.js', 'docs/archive/UPGRADE-0.4.3.md', 'UPGRADE-0.5.0.md', 'ACCOUNTS.md',
-    'lib/login.js', 'lib/quota.js', 'lib/sse.js', 'lib/panel.js', 'scripts/account-login.js', 'compose.profile.yaml', 'compose.profile.host.yaml',
-    'tests/accounts-quota.test.js', 'tests/model-latency.test.js',
-    'scripts/deploy-agent.py', 'tests/test_network_deploy.py', 'NETWORK-DEPLOY.md', '.github/workflows/publish.yml',
-    'scripts/issue-deploy-command.py', '.github/workflows/remote-deploy.yml', 'REMOTE-CONTROL.md', 'PANEL.md',
-    'scripts/panel-host.py', 'scripts/install-panel.py', 'web/index.html', 'web/app.js', 'web/state.js', 'web/dom.js', 'web/icons.js', 'web/api.js', 'web/theme.js', 'web/filters.js', 'web/overview.js', 'web/accounts.js', 'web/models.js', 'web/usage.js', 'web/logs.js', 'web/release.js', 'web/palette.js', 'web/style.css', 'web/tokens.css', 'web/modal.js', 'web/undo.js', 'web/icon.png',
-    'tests/panel.test.js', 'tests/panel-assets.test.js', 'tests/test_panel_host.py', 'tests/sse-failures.test.js', 'STREAM-TROUBLESHOOTING.md', 'HERMES.md',
-    'CODEX.md', 'VERIFY.md', 'tests/identity-fallback.test.js', 'tests/codex-account.test.js',
-    'tests/hosted-accounts.test.js', 'docs/archive/UPGRADE-0.8.0.md', 'tests/web-panel.test.js', 'scripts/verify-package.py', 'RECOVERY.md', 'tests/test_release_source.py', 'UPDATE-TROUBLESHOOTING.md',
-    'lib/membership.js', 'lib/window-keeper.js', 'tests/membership-window.test.js', 'MEMBERSHIP-WINDOWS.md',
-    'lib/usage.js', 'tests/usage.test.js', 'USAGE.md', 'tests/gpt-fidelity.test.js',
-    'tests/request-body.test.js', 'docs/archive/UPGRADE-0.8.10.md', 'UPGRADE-0.9.0.md',
-    'lib/roster.js', 'lib/space-credit.js', 'tests/space-credit.test.js', 'SPACE-CREDIT.md', 'tests/space-manage.test.js', 'tests/proxy-hotpath.test.js', 'WIRE-FORMAT.md', 'tests/latest-mirasim.test.js', 'tests/quota-roster.test.js',
-    'tests/design-tokens.test.js', 'tests/a11y-static.test.js', 'tests/reauth.test.js', 'tests/mirasim-adapters.test.js',
-    'tests/local-only.test.js', 'SPACE-BACKEND.md', 'tests/space-backend.test.js', 'lib/space-messages.js', 'lib/space-gateway.js', 'tests/official-wire-format.test.js', 'tests/helpers/official-core.js', 'lib/vendor/cc.wasm', 'LOCAL-ONLY.md', 'tests/no-duplicate-definitions.test.js',
-    'tests/docker-context.test.js',
-    'lib/config.js', 'lib/log.js', 'lib/models.js', 'lib/session-backend.js',
-    'lib/clients.js', 'lib/sub2api.js', 'lib/accounts.js', 'lib/proxy.js', 'lib/cli.js',
-    'tests/architecture-acyclic.test.js', 'tests/panel-bugs.test.js', 'scripts/benchmark-proxy.js'
-)
+    $manifestData.package_root_files +
+    $manifestData.lib_modules +
+    $manifestData.container_scripts +
+    $manifestData.extra_scripts +
+    $webFiles.ToArray() +
+    $manifestData.licenses +
+    $manifestData.workflows +
+    $docFiles +
+    $testFiles
+) | Select-Object -Unique
 
 function Get-ByteHash([byte[]]$Bytes) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -55,12 +54,11 @@ function Write-Bundle([string]$Name, [bool]$Private) {
     foreach ($relative in $sourceFiles) {
         $full = Join-Path $root $relative
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { throw "Missing project file: $relative" }
-        # Binary assets go in byte for byte. `.wasm` is the crypto core vendored from
-        # the desktop client — decoding it as UTF-8 corrupts it exactly like a PNG.
-        if (@('.png', '.wasm') -contains [System.IO.Path]::GetExtension($relative)) {
+        # Binary assets go in byte for byte.
+        if ([System.IO.Path]::GetExtension($relative) -eq '.png') {
             $entries[$relative] = [System.IO.File]::ReadAllBytes($full)
         } else {
-            # Normalize text only: decoding a PNG or wasm as UTF-8 corrupts it.
+            # Normalize text only: decoding a PNG as UTF-8 corrupts it.
             $text = [System.IO.File]::ReadAllText($full).Replace("`r`n", "`n").TrimStart([char]0xfeff)
             $entries[$relative] = $utf8.GetBytes($text)
         }

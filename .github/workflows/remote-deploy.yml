@@ -30,6 +30,7 @@ jobs:
       - name: Publish command (not a server completion acknowledgment)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_COMMAND_HMAC_KEY: ${{ secrets.DEPLOY_COMMAND_HMAC_KEY }}
           DEPLOY_TARGET: ${{ inputs.target }}
           DEPLOY_ACTION: ${{ inputs.action }}
         run: python3 scripts/issue-deploy-command.py

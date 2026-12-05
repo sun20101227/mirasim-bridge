@@ -8,20 +8,29 @@
 // can be proven offline. Whether the relay accepts a given request is a server-side
 // decision and is NOT asserted here.
 //
-// The wasm is vendored at lib/vendor/cc.wasm and loaded lazily; tests skip cleanly if
-// the file is absent (e.g. a source-only checkout that stripped binaries).
+// The wasm is a proprietary binary extracted from the official desktop client,
+// so it is never tracked in git or shipped in Docker images / source archives.
+// Point MIRASIM_OFFICIAL_WASM at a local copy (or place it at gitignored
+// private/cc.wasm) to run byte-for-byte checks; otherwise tests skip cleanly.
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
 
-const WASM_PATH = path.join(__dirname, '..', '..', 'lib', 'vendor', 'cc.wasm');
+const DEFAULT_WASM_PATH = path.join(__dirname, '..', '..', 'private', 'cc.wasm');
+let cachedPath = null;
 let cached = null;
 
-/** Load the official crypto core, or null when the vendored wasm is not present. */
+function resolveWasmPath() {
+  const envPath = process.env.MIRASIM_OFFICIAL_WASM;
+  if (typeof envPath === 'string' && envPath.trim()) return path.resolve(envPath.trim());
+  return DEFAULT_WASM_PATH;
+}
+
+/** Load the official crypto core, or null when no local wasm fixture is present. */
 async function loadCore() {
-  if (cached) return cached;
-  if (!fs.existsSync(WASM_PATH)) return null;
-  const { instance } = await WebAssembly.instantiate(fs.readFileSync(WASM_PATH), {});
+  const wasmPath = resolveWasmPath();
+  if (cached && cachedPath === wasmPath) return cached;
+  if (!fs.existsSync(wasmPath)) return null;
+  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
   const ex = instance.exports;
   const memory = () => new Uint8Array(ex.memory.buffer);
   const put = (value) => {
@@ -40,6 +49,7 @@ async function loadCore() {
     ex.cc_free(ptr, len);
     return out;
   };
+  cachedPath = wasmPath;
   cached = {
     exports: Object.keys(ex).sort(),
     canonical(fields, meta, body) {
@@ -55,4 +65,4 @@ async function loadCore() {
   return cached;
 }
 
-module.exports = { loadCore, WASM_PATH };
+module.exports = { loadCore, resolveWasmPath, WASM_PATH: DEFAULT_WASM_PATH };

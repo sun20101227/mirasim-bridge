@@ -185,8 +185,11 @@ class PanelHostTests(unittest.TestCase):
         self.assertNotIn('subprocess.run', host_src)
         self.assertFalse((root / 'scripts/panel-bridge.js').exists(), 'scripts/panel-bridge.js should be removed')
 
-        panel_src = (root / 'lib/panel.js').read_text(encoding='utf-8')
-        panel_ops = set(re.findall(r"operation === '([^']+)'", panel_src))
+        panel_ops = set()
+        for handler_file in sorted((root / 'lib').glob('panel-*.js')):
+            src = handler_file.read_text(encoding='utf-8')
+            for quoted, bare in re.findall(r"^\s+async\s+(?:'([a-z][a-z0-9/-]*)'|([a-z][a-z0-9_-]*))\s*\(", src, re.M):
+                panel_ops.add(quoted or bare)
         browser_ops = set()
         for js_file in (root / 'web').glob('*.js'):
             browser_ops.update(re.findall(r"api\('([a-z][a-z/-]*)'", js_file.read_text(encoding='utf-8')))

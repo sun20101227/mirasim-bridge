@@ -43,12 +43,14 @@ def main():
     if agent.state.get('phase') in module.ACTIVE:
         raise ValueError('Wait for the current deployment to complete first')
     destination = Path('/opt/mirasim-deploy')
-    files = {'deploy-agent.py': source / 'scripts/deploy-agent.py',
-             'panel-host.py': source / 'scripts/panel-host.py',
-             **{'web/' + n: source / 'web' / n for n in (
-                 'index.html', 'app.js', 'state.js', 'dom.js', 'icons.js', 'api.js', 'theme.js', 'filters.js',
-                 'overview.js', 'accounts.js', 'models.js', 'usage.js', 'logs.js', 'release.js', 'palette.js',
-                 'style.css', 'tokens.css', 'modal.js', 'undo.js', 'icon.png')}}
+    manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
+    files = {}
+    for dest_name, container_path in manifest['host_service_files'].items():
+        rel = container_path.removeprefix('/app/')
+        files[dest_name] = source / rel
+    for spec in manifest['panel_assets'].values():
+        web_name = 'web/' + spec[0]
+        files.setdefault(web_name, source / web_name)
     contents = {name: file.read_bytes() for name, file in files.items()}
     # Single service owns the journal. Stop it before replacing its code/config.
     module.command(['systemctl', 'stop', 'mirasim-deploy.service'], timeout=240)

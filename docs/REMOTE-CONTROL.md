@@ -50,6 +50,18 @@ sudo journalctl -u mirasim-deploy --since '15 min ago' --no-pager
 
 GitHub 仓库写入者拥有下发升级/回退的权限；指令是公开的，但只含随机编号、服务器标识、动作及时间，不含 IP、凭证或日志。服务器通过 HTTPS 读取固定仓库，拒绝接入前的旧指令、过期/未来指令、错误目标和额外字段，执行前记录指令，重启后也不会重复执行。同一秒发布的多个指令最多接受一个。
 
+### 可选加固：独立 HMAC-SHA256 验签
+
+若希望将「GitHub 分支写入权限」与「宿主机 root 升级授权」解耦，可生成一份至少 32 字符的随机密钥，同时存入 GitHub Actions Secret `DEPLOY_COMMAND_HMAC_KEY` 和宿主机 `/etc/mirasim-deploy/remote.key`（权限 `0600`），然后执行：
+
+```bash
+sudo python3 /opt/mirasim-deploy/deploy-agent.py enable-remote \
+  --repository sun20101227/mirasim-bridge --target main \
+  --hmac-key-file /etc/mirasim-deploy/remote.key
+```
+
+启用后，工作流会自动为每条指令附加 `sig`（HMAC-SHA256），宿主机将拒绝所有缺失或签名不匹配的指令。
+
 ## 停用
 
 在网页终端编辑 `/etc/mirasim-deploy/config.json`，删除 `remote_control` 字段，然后执行 `sudo systemctl restart mirasim-deploy`。只停用远程检查，原本的本机管理接口仍可用。改变服务器标识也通过再次执行 `enable-remote --target 新标识` 完成。

@@ -13,3 +13,4 @@
 Responses 请求规范化还参考 [CLIProxyAPI v7.3.17 的 Responses→Codex 转换器](https://github.com/router-for-me/CLIProxyAPI/blob/v7.3.17/internal/translator/codex/openai/responses/codex_openai-responses_request.go)，其 MIT 许可保留在 [licenses/CLIProxyAPI.txt](licenses/CLIProxyAPI.txt)。
 没有包含 CPA 管理面板、插件 ABI、OAuth 网页、图片生成与协议间翻译器。
 `scripts/export-credential.js` 的 `mrs1` 兼容格式另由本机 Mirasim 后端行为核对；仅导出当前用户的 Mirasim 账号凭证，不导出其他 provider 密钥。
+本仓库、源码发布包与 Docker 镜像**均不包含** Mirasim 官方客户端的专有二进制（如 `cc.wasm` 或 `server.cjs`）；离线字节级比对测试仅在本地显式提供 `MIRASIM_OFFICIAL_WASM`（或 `.gitignore` 内的 `private/cc.wasm`）时执行。

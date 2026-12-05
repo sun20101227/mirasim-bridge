@@ -7,7 +7,7 @@ usage() {
   cat <<'EOF'
 Fresh install:
   sudo bash install.sh --setting-json FILE --sub2api-url URL --group-id ID \
-    [--admin-key-file FILE] [--backend relay|session] [--account-name mirasim-cloud]
+    [--admin-key-file FILE] [--backend relay|session|space] [--account-name mirasim-cloud]
 Upgrade (preserves configuration and refreshed credentials):
   sudo systemctl stop mirasim-bridge
   sudo bash install.sh
@@ -15,7 +15,7 @@ Options:
   --user mirasim --listen-host 127.0.0.1 --public-base-url URL
   --replace-setting --setting-json FILE  (backup and replace configured credentials)
   --server-cjs FILE  (session only; existing installed file can be reused)
-Requires Linux/systemd and Node >=18. Relay needs no Claude CLI/server.cjs.
+Requires Linux/systemd and Node >=18 (Node >=22 for backend=space). Relay/space need no Claude CLI/server.cjs.
 Existing config wins over CLI options, including backend. Service stays stopped.
 EOF
 }
@@ -42,7 +42,7 @@ while (($#)); do
 done
 [[ "$(uname -s)" == Linux && "$EUID" == 0 ]] || die 'Run on Linux with sudo'
 [[ "$SVC_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$SVC_USER" != root ]] || die 'Invalid service user'
-[[ "$BACKEND" == relay || "$BACKEND" == session ]] || die 'Invalid backend'
+[[ "$BACKEND" == relay || "$BACKEND" == session || "$BACKEND" == space ]] || die 'Invalid backend'
 for cmd in node systemctl runuser getent install readlink id; do command -v "$cmd" >/dev/null || die "Missing: $cmd"; done
 [[ -d /run/systemd/system ]] || die 'systemd is required (not a plain container)'
 if systemctl is-active --quiet mirasim-bridge; then die 'Stop mirasim-bridge before upgrading'; fi
@@ -50,9 +50,32 @@ NODE_BIN=$(command -v node)
 [[ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 18')" == true ]] || die 'Node >=18 required'
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 DEST=/opt/mirasim-bridge
-FILES=(mirasim-bridge.js lib/config.js lib/log.js lib/models.js lib/session-backend.js lib/clients.js lib/sub2api.js lib/accounts.js lib/proxy.js lib/cli.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js lib/roster.js lib/space-gateway.js lib/space-messages.js web/index.html web/app.js web/state.js web/dom.js web/icons.js web/api.js web/theme.js web/filters.js web/overview.js web/accounts.js web/models.js web/usage.js web/logs.js web/release.js web/palette.js web/style.css web/tokens.css web/modal.js web/undo.js web/icon.png scripts/account-login.js scripts/deployment.js MEMBERSHIP-WINDOWS.md USAGE.md ACCOUNTS.md UPGRADE-0.5.0.md README.md DEPLOY.md DOCKER.md SUB2API-PLUGIN.md MULTI-MODEL.md RELAY.md SPACE-CREDIT.md WIRE-FORMAT.md AUDIT.md CHANGELOG.md DESIGN.md THIRD-PARTY-NOTICES.md licenses/cpa-plugin-mirasim.txt licenses/CLIProxyAPI.txt config.example.json)
+[[ -f "$SCRIPT_DIR/manifest.json" ]] || die 'Package incomplete: manifest.json'
+mapfile -t FILES < <(node - "$SCRIPT_DIR/manifest.json" "$SCRIPT_DIR" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const [manifestPath, root] = process.argv.slice(2);
+const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const web = [...new Set(Object.values(m.panel_assets || {}).map(([f]) => 'web/' + f))];
+const docs = fs.existsSync(path.join(root, 'docs'))
+  ? fs.readdirSync(path.join(root, 'docs')).filter((f) => f.endsWith('.md')).sort().map((f) => 'docs/' + f)
+  : [];
+const files = [
+  'mirasim-bridge.js', 'manifest.json', 'config.example.json',
+  'README.md', 'CHANGELOG.md', 'THIRD-PARTY-NOTICES.md',
+  ...m.lib_modules, ...web, ...m.install_scripts, ...m.licenses, ...docs,
+];
+process.stdout.write([...new Set(files)].join('\n') + '\n');
+NODE
+)
+mapfile -t JS_FILES < <(node - "$SCRIPT_DIR/manifest.json" <<'NODE'
+const fs = require('fs');
+const m = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+process.stdout.write(['mirasim-bridge.js', ...m.lib_modules, ...m.install_scripts].join('\n') + '\n');
+NODE
+)
 for file in "${FILES[@]}" mirasim-bridge.service; do [[ -f "$SCRIPT_DIR/$file" ]] || die "Package incomplete: $file"; done
-for file in mirasim-bridge.js lib/config.js lib/log.js lib/models.js lib/session-backend.js lib/clients.js lib/sub2api.js lib/accounts.js lib/proxy.js lib/cli.js lib/relay.js lib/responses.js lib/openai-messages.js lib/login.js lib/quota.js lib/sse.js lib/usage.js lib/panel.js lib/membership.js lib/window-keeper.js lib/space-credit.js lib/roster.js lib/space-gateway.js lib/space-messages.js scripts/account-login.js scripts/deployment.js; do node --check "$SCRIPT_DIR/$file"; done
+for file in "${JS_FILES[@]}"; do node --check "$SCRIPT_DIR/$file"; done
 EXISTING=0
 if [[ -f "$DEST/config.json" ]]; then
   EXISTING=1
@@ -73,6 +96,9 @@ else
   [[ -n "$ADMIN_KEY" ]] || die 'Admin key is empty'
 fi
 SERVICE_PATH="$(dirname "$NODE_BIN"):/usr/local/bin:/usr/bin:/bin"
+if [[ "$BACKEND" == space ]]; then
+  [[ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 22 && typeof globalThis.WebSocket === "function"')" == true ]] || die 'backend=space requires Node >= 22 (built-in WebSocket)'
+fi
 if [[ "$BACKEND" == session ]]; then
   SERVER_CJS="${SERVER_CJS:-$DEST/server.cjs}"
   [[ -f "$SERVER_CJS" ]] || die 'Session backend requires --server-cjs FILE'
@@ -107,7 +133,7 @@ fi
 node - "$SCRIPT_DIR" "$CHECK_SETTING" "$BACKEND" <<'NODE'
 try {
   const [dir, file, backend] = process.argv.slice(2);
-  if (backend === 'relay') require(dir + '/lib/relay').loadCredential(file);
+  if (backend === 'relay' || backend === 'space') require(dir + '/lib/relay').loadCredential(file);
   else {
     const s = JSON.parse(require('fs').readFileSync(file, 'utf8'));
     if (!s?.auth?.token || !s?.device?.privateKey) throw Error('Session requires desktop-format setting.json');
@@ -122,7 +148,7 @@ const [dir, dest, url, name, group, host, publicUrl, backend] = process.argv.sli
 require(dir + '/scripts/deployment').newConfig({ dest, url, name, group, host, publicUrl, backend, adminKey: process.env.ADMIN_KEY });
 NODE
 fi
-install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$DEST" "$DEST/lib" "$DEST/web" "$DEST/licenses" "$DEST/scripts"
+install -d -m 0750 -o "$SVC_USER" -g "$SVC_GROUP" "$DEST" "$DEST/lib" "$DEST/web" "$DEST/licenses" "$DEST/scripts" "$DEST/docs"
 for file in "${FILES[@]}"; do
   [[ "$(readlink -f "$SCRIPT_DIR/$file")" == "$DEST/$file" ]] || install -m 0644 "$SCRIPT_DIR/$file" "$DEST/$file"
 done
@@ -162,7 +188,7 @@ NODE
 systemctl daemon-reload
 cd "$DEST"
 if ! runuser -u "$SVC_USER" -- env HOME="$SVC_HOME" PATH="$SERVICE_PATH" "$NODE_BIN" mirasim-bridge.js doctor; then
-  die 'Installed, but doctor failed. Service was NOT started; see DEPLOY.md.'
+  die 'Installed, but doctor failed. Service was NOT started; see docs/DEPLOY.md.'
 fi
 echo 'Next: sudo systemctl enable --now mirasim-bridge'
 echo 'Logs: sudo journalctl -u mirasim-bridge -f'

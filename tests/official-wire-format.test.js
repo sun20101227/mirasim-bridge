@@ -2,7 +2,8 @@
 // Proof that our relay request encoding matches the official client's, byte for byte.
 //
 // The official desktop client carries its signing core as an embedded wasm module
-// (`cc_sign` / `cc_seal` / `cc_canonical`). We vendor that module and compare:
+// (`cc_sign` / `cc_seal` / `cc_canonical`). When a local copy is provided via
+// `MIRASIM_OFFICIAL_WASM` or gitignored `private/cc.wasm`, we compare:
 //
 //   canonical(input)  ===  cc_canonical(fields, meta, body)
 //   seal(...)         ===  cc_seal(...)
@@ -10,7 +11,7 @@
 // If either drifts, the bridge is no longer speaking the relay's wire format and
 // this test fails. What it deliberately does NOT claim: that the relay accepts the
 // request. Header/signature *format* is provable offline; server acceptance is not —
-// see SPACE-CREDIT.md for the observed 401 device_signature responses.
+// see docs/WIRE-FORMAT.md for the observed 401 device_signature responses.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -21,7 +22,7 @@ const SEAL_KEY = Buffer.from('HlyNMMeGXryasYLJuYQ/9ksCD4AYVVy1zXKAtJdpJn4=', 'ba
 
 test('our canonical string is byte-identical to the official crypto core', async (t) => {
   const core = await loadCore();
-  if (!core) return t.skip('lib/vendor/cc.wasm not present');
+  if (!core) return t.skip('official cc.wasm fixture not present (set MIRASIM_OFFICIAL_WASM or place at private/cc.wasm)');
 
   const fields = ['POST', '/v1/messages', '1700000000000', 'NONCE123', 'DEVICEID', '0.0.736', 'CREDENTIAL'];
   const meta = { 'x-mirasim-agent': 'claude', 'x-mirasim-session': 'mirasim_x' };
@@ -47,7 +48,7 @@ test('our canonical string is byte-identical to the official crypto core', async
 
 test('our envelope is byte-identical to the official cc_seal', async (t) => {
   const core = await loadCore();
-  if (!core) return t.skip('lib/vendor/cc.wasm not present');
+  if (!core) return t.skip('official cc.wasm fixture not present (set MIRASIM_OFFICIAL_WASM or place at private/cc.wasm)');
 
   const ephemeral = Buffer.alloc(32, 7);
   const nonce = Buffer.alloc(12, 9);
@@ -63,7 +64,7 @@ test('our envelope is byte-identical to the official cc_seal', async (t) => {
 
 test('signing the official canonical yields a 64-byte Ed25519 signature', async (t) => {
   const core = await loadCore();
-  if (!core) return t.skip('lib/vendor/cc.wasm not present');
+  if (!core) return t.skip('official cc.wasm fixture not present (set MIRASIM_OFFICIAL_WASM or place at private/cc.wasm)');
 
   const { privateKey } = crypto.generateKeyPairSync('ed25519');
   const seed = Buffer.from(privateKey.export({ format: 'jwk' }).d, 'base64url');

@@ -39,16 +39,23 @@ class DeploymentTests(unittest.TestCase):
         self.fail_pull = False
         self.version = '0.6.0'
         # What the new image carries at HOST_FILES paths; tests may alter it.
-        self.image_files = {'deploy-agent.py': b'NEW_AGENT = 2\n', 'panel-host.py': b'PANEL = 1\n',
-                            'web/index.html': b'<html>', 'web/app.js': b'new app',
-                            'web/state.js': b'//state', 'web/dom.js': b'//dom', 'web/icons.js': b'//icons', 'web/api.js': b'//api',
-                            'web/theme.js': b'//theme', 'web/filters.js': b'//filters',
-                            'web/overview.js': b'//overview', 'web/accounts.js': b'//accounts',
-                            'web/models.js': b'//models', 'web/usage.js': b'//usage',
-                            'web/logs.js': b'//logs', 'web/release.js': b'//release',
-                            'web/palette.js': b'//palette', 'web/style.css': b'css',
-                            'web/tokens.css': b':root{}', 'web/modal.js': b'//modal', 'web/undo.js': b'//undo',
-                            'web/icon.png': b'PNG'}
+        manifest_bytes = (Path(__file__).parents[1] / 'manifest.json').read_bytes()
+        self.image_files = {}
+        for name in m.HOST_FILES:
+            if name == 'deploy-agent.py':
+                self.image_files[name] = b'NEW_AGENT = 2\n'
+            elif name == 'panel-host.py':
+                self.image_files[name] = b'PANEL = 1\n'
+            elif name == 'manifest.json':
+                self.image_files[name] = manifest_bytes
+            elif name == 'web/app.js':
+                self.image_files[name] = b'new app'
+            elif name == 'web/index.html':
+                self.image_files[name] = b'<html>'
+            elif name == 'web/icon.png':
+                self.image_files[name] = b'PNG'
+            else:
+                self.image_files[name] = f'// {name}\n'.encode('utf-8')
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -62,7 +69,14 @@ class DeploymentTests(unittest.TestCase):
         if args[:2] == ['docker', 'create']:
             return 'e' * 64
         if args[:2] == ['docker', 'cp']:
-            name = next(n for n, src in m.HOST_FILES.items() if args[2].endswith(':' + src))
+            container_path = args[2].split(':', 1)[1]
+            name = next((n for n, src in m.HOST_FILES.items() if src == container_path), None)
+            if name is None and container_path.startswith('/app/'):
+                cand = container_path[len('/app/'):]
+                if cand in self.image_files:
+                    name = cand
+            if name is None:
+                raise RuntimeError('missing container file: ' + container_path)
             Path(args[3]).write_bytes(self.image_files[name])
             return ''
         if args[0] == 'systemd-run':
@@ -455,6 +469,55 @@ class HostSelfUpdateTests(DeploymentTests):
         agent.deploy()
         self.assertEqual(agent.status()['phase'], 'succeeded')
         self.assertEqual(agent.status()['target_health']['main']['schedulable'], 'off')
+
+    def test_remote_command_hmac_verification(self):
+        spec = importlib.util.spec_from_file_location('issue_cmd', Path(__file__).parents[1] / 'scripts/issue-deploy-command.py')
+        issuer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(issuer)
+        key_file = self.root / 'remote.key'
+        secret = 'k' * 64
+        key_file.write_text(secret + '\n', encoding='utf-8')
+        now = 1_800_000_000
+        remote = {'repository': 'example/mirasim', 'target': 'main', 'enrolled_at': now - 10, 'hmac_key_file': str(key_file)}
+
+        signed = issuer.make_command('main', 'deploy', now=now, hmac_key=secret)
+        self.assertIn('sig', signed)
+        self.assertEqual(m.validate_remote_command(signed, remote, now=now)['sig'], signed['sig'])
+
+        unsigned = issuer.make_command('main', 'deploy', now=now)
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            m.validate_remote_command(unsigned, remote, now=now)
+
+        tampered = {**signed, 'action': 'rollback'}
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            m.validate_remote_command(tampered, remote, now=now)
+
+        wrong_key = issuer.make_command('main', 'deploy', now=now, hmac_key='x' * 64)
+        with self.assertRaisesRegex(ValueError, 'signature'):
+            m.validate_remote_command(wrong_key, remote, now=now)
+
+        # Backward compatibility: when hmac_key_file is not configured, unsigned commands still pass.
+        plain_remote = {'repository': 'example/mirasim', 'target': 'main', 'enrolled_at': now - 10}
+        self.assertEqual(m.validate_remote_command(unsigned, plain_remote, now=now)['action'], 'deploy')
+
+    def test_stage_host_files_discovers_new_web_asset_from_new_image_manifest(self):
+        manifest = json.loads(self.image_files['manifest.json'].decode('utf-8'))
+        manifest['panel_assets']['/panel/extra-widget.js'] = ['extra-widget.js', 'text/javascript']
+        self.image_files['manifest.json'] = json.dumps(manifest).encode('utf-8')
+        self.image_files['web/extra-widget.js'] = b'export const extra = 1;\n'
+        agent = self.agent()
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'succeeded')
+        self.assertEqual((self.host / 'web' / 'extra-widget.js').read_bytes(), b'export const extra = 1;\n')
+
+    def test_stage_host_files_rejects_path_traversal_in_new_image_manifest(self):
+        manifest = json.loads(self.image_files['manifest.json'].decode('utf-8'))
+        manifest['panel_assets']['/panel/evil.js'] = ['../etc/passwd', 'text/javascript']
+        self.image_files['manifest.json'] = json.dumps(manifest).encode('utf-8')
+        agent = self.agent()
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'failed')
+        self.assertEqual((self.host / 'deploy-agent.py').read_text(), 'OLD_AGENT = 1\n')
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node needed to execute the real readiness probe')

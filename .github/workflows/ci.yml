@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Node regression tests and selftest
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tests/*.test.js
+          node mirasim-bridge.js selftest
+      - name: Run Python host/deploy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Check bash installer syntax
+        shell: bash
+        run: bash -n install.sh
+      - name: Verify source package integrity
+        shell: pwsh
+        run: |
+          $version = (& node mirasim-bridge.js --version).Trim()
+          ./package.ps1
+          python3 scripts/verify-package.py "dist/mirasim-bridge-$version-source.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Source archive verification failed' }

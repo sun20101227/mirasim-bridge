@@ -50,8 +50,12 @@ test('release/install allowlists carry required membership and keeper modules', 
   const docker = fs.readFileSync(path.join(root, '.dockerignore'), 'utf8');
   const install = fs.readFileSync(path.join(root, 'install.sh'), 'utf8');
   const bundle = fs.readFileSync(path.join(root, 'package.ps1'), 'utf8');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  assert.ok(install.includes('manifest.json') && install.includes('lib_modules'));
+  assert.ok(bundle.includes('manifest.json') && bundle.includes('lib_modules'));
   for (const file of ['lib/membership.js', 'lib/window-keeper.js', 'lib/panel.js']) {
-    assert.ok(docker.includes('!' + file)); assert.ok(install.includes(file)); assert.ok(bundle.includes(file));
+    assert.ok(docker.includes('!' + file));
+    assert.ok(manifest.lib_modules.includes(file));
   }
 });
 

@@ -93,3 +93,48 @@ test('the web assets the console loads are all inside the build context', () => 
   const missing = unique.filter((rel) => !dockerAllows(rel, lines) || !fs.existsSync(path.join(root, rel)));
   assert.deepEqual(missing, [], 'assets referenced by web/index.html but not shipped:\n  ' + missing.join('\n  '));
 });
+
+test('manifest.json stays synchronized with disk files, .dockerignore, Dockerfile, and excludes proprietary wasm', () => {
+  const lines = read('.dockerignore').split('\n');
+  const manifest = JSON.parse(read('manifest.json'));
+  const dockerfile = read('Dockerfile');
+
+  assert.ok(dockerAllows('manifest.json', lines), 'manifest.json must be in .dockerignore allowlist');
+  assert.ok(dockerfile.includes('manifest.json'), 'Dockerfile must COPY manifest.json');
+
+  // Proprietary desktop binary must never enter the Docker build context or git tree.
+  assert.ok(!dockerAllows('lib/vendor/cc.wasm', lines), 'proprietary cc.wasm must be excluded from Docker build context');
+  assert.ok(!dockerAllows('private/cc.wasm', lines), 'private/cc.wasm must be excluded from Docker build context');
+  assert.ok(!fs.existsSync(path.join(root, 'lib', 'vendor', 'cc.wasm')), 'lib/vendor/cc.wasm must not exist in repo');
+
+  // Every lib/*.js on disk matches manifest.lib_modules and is allowlisted in .dockerignore.
+  const diskLibs = fs.readdirSync(path.join(root, 'lib')).filter((f) => f.endsWith('.js')).map((f) => `lib/${f}`).sort();
+  const manifestLibs = [...manifest.lib_modules].sort();
+  assert.deepEqual(manifestLibs, diskLibs, 'manifest.lib_modules must match lib/*.js on disk');
+  for (const rel of manifestLibs) {
+    assert.ok(dockerAllows(rel, lines), `${rel} must be allowlisted in .dockerignore`);
+  }
+
+  // Every web/* asset on disk matches manifest.panel_assets.
+  const diskWeb = fs.readdirSync(path.join(root, 'web')).sort();
+  const manifestWeb = [...new Set(Object.values(manifest.panel_assets).map(([f]) => f))].sort();
+  assert.deepEqual(manifestWeb, diskWeb, 'manifest.panel_assets must cover every file in web/');
+
+  // Every container script in manifest is allowlisted and copied into Dockerfile.
+  for (const rel of manifest.container_scripts) {
+    assert.ok(fs.existsSync(path.join(root, rel)), `${rel} in manifest.container_scripts must exist`);
+    assert.ok(dockerAllows(rel, lines), `${rel} must be allowlisted in .dockerignore`);
+    assert.ok(dockerfile.includes(rel), `${rel} must be copied in Dockerfile`);
+  }
+
+  // Relative markdown links in README.md must all resolve to real files.
+  const readme = read('README.md');
+  const broken = [];
+  for (const m of readme.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)) {
+    const target = m[1];
+    if (/^(?:https?:\/\/|mailto:|#)/.test(target)) continue;
+    const relPath = target.split('#')[0];
+    if (relPath && !fs.existsSync(path.join(root, relPath))) broken.push(target);
+  }
+  assert.deepEqual(broken, [], 'Broken relative links in README.md:\n  ' + broken.join('\n  '));
+});

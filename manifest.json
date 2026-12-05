@@ -1,0 +1,109 @@
+{
+  "panel_assets": {
+    "/panel": ["index.html", "text/html"],
+    "/panel/": ["index.html", "text/html"],
+    "/panel/app.js": ["app.js", "text/javascript"],
+    "/panel/state.js": ["state.js", "text/javascript"],
+    "/panel/dom.js": ["dom.js", "text/javascript"],
+    "/panel/icons.js": ["icons.js", "text/javascript"],
+    "/panel/api.js": ["api.js", "text/javascript"],
+    "/panel/theme.js": ["theme.js", "text/javascript"],
+    "/panel/filters.js": ["filters.js", "text/javascript"],
+    "/panel/overview.js": ["overview.js", "text/javascript"],
+    "/panel/accounts.js": ["accounts.js", "text/javascript"],
+    "/panel/models.js": ["models.js", "text/javascript"],
+    "/panel/usage.js": ["usage.js", "text/javascript"],
+    "/panel/logs.js": ["logs.js", "text/javascript"],
+    "/panel/release.js": ["release.js", "text/javascript"],
+    "/panel/palette.js": ["palette.js", "text/javascript"],
+    "/panel/style.css": ["style.css", "text/css"],
+    "/panel/tokens.css": ["tokens.css", "text/css"],
+    "/panel/modal.js": ["modal.js", "text/javascript"],
+    "/panel/undo.js": ["undo.js", "text/javascript"],
+    "/panel/icon.png": ["icon.png", "image/png"]
+  },
+  "host_service_files": {
+    "deploy-agent.py": "/app/scripts/deploy-agent.py",
+    "panel-host.py": "/app/scripts/panel-host.py",
+    "manifest.json": "/app/manifest.json"
+  },
+  "lib_modules": [
+    "lib/accounts.js",
+    "lib/cli.js",
+    "lib/clients.js",
+    "lib/config.js",
+    "lib/log.js",
+    "lib/login.js",
+    "lib/membership.js",
+    "lib/models.js",
+    "lib/openai-messages.js",
+    "lib/panel.js",
+    "lib/panel-accounts.js",
+    "lib/panel-login.js",
+    "lib/panel-models.js",
+    "lib/panel-space.js",
+    "lib/proxy.js",
+    "lib/quota.js",
+    "lib/relay.js",
+    "lib/responses.js",
+    "lib/roster.js",
+    "lib/selftest.js",
+    "lib/session-backend.js",
+    "lib/space-credit.js",
+    "lib/space-gateway.js",
+    "lib/space-messages.js",
+    "lib/sse.js",
+    "lib/sub2api.js",
+    "lib/usage.js",
+    "lib/window-keeper.js"
+  ],
+  "install_scripts": [
+    "scripts/account-login.js",
+    "scripts/deployment.js"
+  ],
+  "container_scripts": [
+    "scripts/account-login.js",
+    "scripts/container-config.js",
+    "scripts/deploy-agent.py",
+    "scripts/deployment.js",
+    "scripts/export-credential.js",
+    "scripts/healthcheck.js",
+    "scripts/install-panel.py",
+    "scripts/panel-host.py",
+    "scripts/prepare-container.js"
+  ],
+  "extra_scripts": [
+    "scripts/benchmark-proxy.js",
+    "scripts/issue-deploy-command.py",
+    "scripts/verify-package.py"
+  ],
+  "package_root_files": [
+    "mirasim-bridge.js",
+    "manifest.json",
+    "config.example.json",
+    "install.sh",
+    "mirasim-bridge.service",
+    "README.md",
+    "CHANGELOG.md",
+    "THIRD-PARTY-NOTICES.md",
+    ".gitignore",
+    ".gitattributes",
+    "package.ps1",
+    "Dockerfile",
+    ".dockerignore",
+    "compose.yaml",
+    "compose.host.yaml",
+    "compose.profile.yaml",
+    "compose.profile.host.yaml",
+    ".env.example"
+  ],
+  "licenses": [
+    "licenses/cpa-plugin-mirasim.txt",
+    "licenses/CLIProxyAPI.txt"
+  ],
+  "workflows": [
+    ".github/workflows/ci.yml",
+    ".github/workflows/publish.yml",
+    ".github/workflows/remote-deploy.yml"
+  ]
+}

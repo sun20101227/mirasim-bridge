@@ -12,19 +12,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.join(__dirname, '..');
-const FILES = [
-  'mirasim-bridge.js', 'lib/config.js', 'lib/log.js', 'lib/models.js', 'lib/session-backend.js',
-  'lib/clients.js', 'lib/sub2api.js', 'lib/accounts.js', 'lib/proxy.js', 'lib/cli.js',
-  'lib/panel.js', 'lib/relay.js', 'lib/responses.js', 'lib/roster.js',
-  'lib/sse.js', 'lib/usage.js', 'lib/login.js', 'lib/quota.js', 'lib/membership.js',
-  'lib/window-keeper.js', 'lib/space-credit.js', 'lib/space-gateway.js', 'lib/space-messages.js',
-  'scripts/account-login.js',
-  'scripts/deployment.js', 'scripts/container-config.js', 'scripts/healthcheck.js',
-  'scripts/export-credential.js',
-  'web/app.js', 'web/state.js', 'web/dom.js', 'web/icons.js', 'web/api.js', 'web/theme.js', 'web/filters.js',
-  'web/overview.js', 'web/accounts.js', 'web/models.js', 'web/usage.js', 'web/logs.js',
-  'web/release.js', 'web/palette.js', 'web/modal.js', 'web/undo.js',
-];
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+const FILES = [...new Set([
+  'mirasim-bridge.js',
+  ...manifest.lib_modules,
+  ...manifest.container_scripts.filter((f) => f.endsWith('.js')),
+  ...manifest.extra_scripts.filter((f) => f.endsWith('.js')),
+  ...Object.values(manifest.panel_assets).map(([file]) => `web/${file}`).filter((f) => f.endsWith('.js')),
+])];
 
 /**
  * Top-level `function name` / `const name` / `let name` / `class name` declarations.

@@ -98,7 +98,7 @@ await gateway.runTurn({ …, onUpdate: (field, value) => { if (field === 'model'
 }
 ```
 
-`node_id` 必须是合法的空间节点 ID（`space-…`）。仍需要 `relay.setting_json` 指向可用的 access token，因为网关会话是用它签发的。
+`node_id` 必须是合法的空间节点 ID（`space-…`）。运行时需要 **Node ≥ 22**（依赖内置 `WebSocket`；官方容器镜像默认使用 Node 22）。仍需要 `relay.setting_json` 指向可用的 access token，因为网关会话是用它签发的。
 
 ## 可用接口
 

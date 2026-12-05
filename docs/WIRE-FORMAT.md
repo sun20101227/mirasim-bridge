@@ -4,7 +4,7 @@
 
 ## 已证明一致（字节级，有回归测试）
 
-官方桌面客户端把签名内核编译成 wasm 内嵌在 `server-main.cjs` 里（导出的 `cc_sign` / `cc_seal` / `cc_canonical`）。仓库把这块 wasm 原样保存在 `lib/vendor/cc.wasm`，`tests/official-wire-format.test.js` 用它做**标准答案**：
+官方桌面客户端把签名内核编译成 wasm 内嵌在 `server-main.cjs` 里（导出的 `cc_sign` / `cc_seal` / `cc_canonical`）。由于该 wasm 属于官方客户端的专有二进制，**本仓库、源码发布包与 Docker 镜像均不随附该文件**；本地验证时通过环境变量 `MIRASIM_OFFICIAL_WASM` 指定路径或放入被 `.gitignore` 忽略的 `private/cc.wasm`，`tests/official-wire-format.test.js` 用它做**标准答案**：
 
 | 项 | 验证方式 | 结果 |
 |---|---|---|
@@ -69,4 +69,4 @@ sha256(body)
 node --test tests/official-wire-format.test.js
 ```
 
-若 `lib/vendor/cc.wasm` 缺失，三条字节级比对会跳过（`SKIP`），第四条 header 划分规则仍会执行。
+若未设置 `MIRASIM_OFFICIAL_WASM` 且本地不存在 `private/cc.wasm`，三条字节级比对会跳过（`SKIP`），第四条 header 划分规则仍会执行。

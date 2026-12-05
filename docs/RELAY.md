@@ -2,7 +2,7 @@
 
 保持原版 sub2api 的配套容器部署见 [DOCKER.md](DOCKER.md)，无需启用原生插件。
 
-新增后端来自 [cpa-plugin-mirasim](https://github.com/KIDA-MNESIA/cpa-plugin-mirasim) 的 Node.js 移植，来源和 MIT 许可见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+新增后端来自 [cpa-plugin-mirasim](https://github.com/KIDA-MNESIA/cpa-plugin-mirasim) 的 Node.js 移植，来源和 MIT 许可见 [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md)。
 
 ## 两种后端
 

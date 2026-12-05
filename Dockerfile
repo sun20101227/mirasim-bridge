@@ -3,7 +3,7 @@ FROM ${NODE_IMAGE}
 
 ENV NODE_ENV=production MIRASIM_CONFIG=/data/config.json
 WORKDIR /app
-COPY --chown=node:node mirasim-bridge.js ./
+COPY --chown=node:node mirasim-bridge.js manifest.json ./
 COPY --chown=node:node lib/ ./lib/
 COPY --chown=node:node web/ ./web/
 COPY --chown=node:node scripts/deployment.js scripts/export-credential.js scripts/prepare-container.js scripts/container-config.js scripts/healthcheck.js scripts/account-login.js scripts/deploy-agent.py scripts/panel-host.py scripts/install-panel.py ./scripts/

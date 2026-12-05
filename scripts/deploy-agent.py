@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-side deployment API for an existing Docker Compose bridge installation."""
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -20,17 +21,57 @@ ACTIVE = {'checking', 'pulling', 'activating', 'rolling_back'}
 HOST_DIR = Path('/opt/mirasim-deploy')
 # Host tools ship inside the same digest-pinned bridge image; they are copied out only after the
 # image passed version + selftest checks, so one web click upgrades containers AND this service.
-HOST_FILES = {'deploy-agent.py': '/app/scripts/deploy-agent.py', 'panel-host.py': '/app/scripts/panel-host.py',
-              'web/index.html': '/app/web/index.html', 'web/app.js': '/app/web/app.js',
-              'web/state.js': '/app/web/state.js', 'web/dom.js': '/app/web/dom.js', 'web/icons.js': '/app/web/icons.js', 'web/api.js': '/app/web/api.js',
-              'web/theme.js': '/app/web/theme.js', 'web/filters.js': '/app/web/filters.js',
-              'web/overview.js': '/app/web/overview.js', 'web/accounts.js': '/app/web/accounts.js',
-              'web/models.js': '/app/web/models.js', 'web/usage.js': '/app/web/usage.js',
-              'web/logs.js': '/app/web/logs.js', 'web/release.js': '/app/web/release.js',
-              'web/palette.js': '/app/web/palette.js', 'web/style.css': '/app/web/style.css',
-              'web/tokens.css': '/app/web/tokens.css', 'web/modal.js': '/app/web/modal.js',
-              'web/undo.js': '/app/web/undo.js', 'web/icon.png': '/app/web/icon.png'}
-SERVICE_FILES = ('deploy-agent.py', 'panel-host.py')
+def _manifest_path():
+    here = Path(__file__).resolve().parent
+    for candidate in (here / 'manifest.json', here.parent / 'manifest.json'):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+ALLOWED_HOST_SERVICE_FILES = {
+    'deploy-agent.py': '/app/scripts/deploy-agent.py',
+    'panel-host.py': '/app/scripts/panel-host.py',
+    'manifest.json': '/app/manifest.json',
+}
+WEB_ASSET_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+
+
+def _host_files_from_manifest(manifest):
+    if not isinstance(manifest, dict):
+        raise ValueError('Invalid manifest format')
+    raw_services = manifest.get('host_service_files')
+    raw_assets = manifest.get('panel_assets')
+    if not isinstance(raw_services, dict) or not isinstance(raw_assets, dict):
+        raise ValueError('Manifest missing host_service_files or panel_assets')
+    files = {}
+    for dest, src in raw_services.items():
+        if ALLOWED_HOST_SERVICE_FILES.get(dest) != src:
+            raise ValueError('Unexpected host service file entry in manifest: ' + str(dest))
+        files[dest] = src
+    for req in ALLOWED_HOST_SERVICE_FILES:
+        if req not in files:
+            raise ValueError('Manifest missing required host file: ' + req)
+    for spec in raw_assets.values():
+        if not isinstance(spec, list) or not spec or not isinstance(spec[0], str) or not WEB_ASSET_NAME_RE.fullmatch(spec[0]):
+            raise ValueError('Invalid panel asset entry in manifest')
+        web_name = 'web/' + spec[0]
+        files.setdefault(web_name, '/app/' + web_name)
+    return files
+
+
+def _load_host_files():
+    path = _manifest_path()
+    if path is not None:
+        return _host_files_from_manifest(json.loads(path.read_text(encoding='utf-8')))
+    # Standalone curl invocation (e.g. `enable-remote` from a temp file without a repo checkout).
+    return {'deploy-agent.py': '/app/scripts/deploy-agent.py',
+            'panel-host.py': '/app/scripts/panel-host.py',
+            'manifest.json': '/app/manifest.json'}
+
+
+HOST_FILES = _load_host_files()
+SERVICE_FILES = ('deploy-agent.py', 'panel-host.py', 'manifest.json')
 
 
 class BoundedHTTPServer(ThreadingHTTPServer):
@@ -198,9 +239,18 @@ def remote_url(repository, target):
     return f'https://raw.githubusercontent.com/{repository}/deploy-control/remote-control/{target}.json'
 
 
+def remote_command_signature(data, hmac_key):
+    key = (hmac_key or '').strip()
+    if len(key) < 32:
+        raise ValueError('Remote command HMAC key must have at least 32 characters')
+    canonical = f"{data['id']}:{data['target']}:{data['action']}:{data['issued_at']}:{data['expires_at']}".encode('utf-8')
+    return hmac.new(key.encode('utf-8'), canonical, hashlib.sha256).hexdigest()
+
+
 def validate_remote_command(data, remote, now=None):
     now = int(time.time()) if now is None else now
-    if not isinstance(data, dict) or set(data) != {'id', 'target', 'action', 'issued_at', 'expires_at'}:
+    required = {'id', 'target', 'action', 'issued_at', 'expires_at'}
+    if not isinstance(data, dict) or not (required <= set(data) <= (required | {'sig'})):
         raise ValueError('Invalid remote command fields')
     if not re.fullmatch(r'[0-9a-f]{32}', str(data['id'])) or data['target'] != remote['target']:
         raise ValueError('Invalid remote command identity')
@@ -211,6 +261,17 @@ def validate_remote_command(data, remote, now=None):
         raise ValueError('Invalid remote command timestamps')
     if not remote['enrolled_at'] <= issued <= now or not issued < expiry <= issued + 900 or now >= expiry:
         raise ValueError('Remote command is expired, predates enrollment, or is from the future')
+    if 'sig' in data and (not isinstance(data['sig'], str) or not re.fullmatch(r'[0-9a-f]{64}', data['sig'])):
+        raise ValueError('Invalid remote command signature format')
+    # Optional defense-in-depth: when hmac_key_file is configured, a compromised
+    # Git push token alone cannot authorize root host deployments without the
+    # separate host-local / Actions-secret HMAC key.
+    key_file = remote.get('hmac_key_file')
+    if key_file:
+        expected = remote_command_signature(data, Path(key_file).read_text(encoding='utf-8'))
+        provided = data.get('sig', '')
+        if not provided or not hmac.compare_digest(provided, expected):
+            raise ValueError('Invalid remote command signature')
     return dict(data)
 
 
@@ -350,8 +411,19 @@ class Agent:
         container = self.run(['docker', 'create', '--network', 'none', image, '--version'])
         if not re.fullmatch(r'[0-9a-f]{12,64}', container):
             raise ValueError('Unexpected container id')
+        target_files = HOST_FILES
         try:
-            for name, source in HOST_FILES.items():
+            # Stage the NEW image's manifest first so newly added web assets are
+            # installed atomically on the first upgrade instead of needing a second deploy.
+            manifest_dest = stage / 'manifest.json'
+            self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
+            manifest_raw = manifest_dest.read_bytes()
+            if not manifest_raw:
+                raise ValueError('Release image is missing a host file')
+            target_files = _host_files_from_manifest(json.loads(manifest_raw.decode('utf-8')))
+            for name, source in target_files.items():
+                if name == 'manifest.json':
+                    continue
                 dest = stage / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 self.run(['docker', 'cp', container + ':' + source, str(dest)])
@@ -361,12 +433,14 @@ class Agent:
             except RuntimeError:
                 pass
         changed = []
-        for name in HOST_FILES:
+        for name in target_files:
             data = (stage / name).read_bytes()
             if not data:
                 raise ValueError('Release image is missing a host file')
             if name.endswith('.py'):
                 compile(data, name, 'exec')  # never install a script this interpreter cannot parse
+            elif name.endswith('.json'):
+                json.loads(data.decode('utf-8'))  # never install a corrupt manifest
             current = self.host_dir / name
             if not current.exists() or current.read_bytes() != data:
                 changed.append(name)
@@ -734,6 +808,9 @@ def install(args):
     destination = Path('/opt/mirasim-deploy/deploy-agent.py')
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     shutil.copyfile(__file__, destination)
+    manifest_src = _manifest_path()
+    if manifest_src is not None:
+        shutil.copyfile(manifest_src, destination.parent / 'manifest.json')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     token = secrets.token_hex(32)
     for name, value in [('api.key', token + '\n'), ('auth.header', 'Authorization: Bearer ' + token + '\n')]:
@@ -768,8 +845,15 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
     existing = config.get('remote_control')
     # Preserve enrollment on a repeat setup of the same target.
     enrolled = existing['enrolled_at'] if existing and existing['repository'] == args.repository and existing['target'] == args.target else int(time.time()) + 1
-    config['remote_control'] = {'repository': args.repository, 'target': args.target,
-                                'enrolled_at': enrolled, 'interval_sec': 30}
+    remote_cfg = {'repository': args.repository, 'target': args.target,
+                  'enrolled_at': enrolled, 'interval_sec': 30}
+    hmac_key_file = getattr(args, 'hmac_key_file', None) or (existing.get('hmac_key_file') if isinstance(existing, dict) else None)
+    if hmac_key_file:
+        key_path = Path(hmac_key_file).resolve(strict=True)
+        if len(key_path.read_text(encoding='utf-8').strip()) < 32:
+            raise ValueError('Remote command HMAC key must have at least 32 characters')
+        remote_cfg['hmac_key_file'] = str(key_path)
+    config['remote_control'] = remote_cfg
     agent = Agent(config, run=run)
     if agent.state.get('phase') in ACTIVE:
         raise ValueError('Wait for the current deployment before updating its agent')
@@ -806,6 +890,7 @@ def main():
     remote = sub.add_parser('enable-remote')
     remote.add_argument('--repository', default='sun20101227/mirasim-bridge')
     remote.add_argument('--target', default='main')
+    remote.add_argument('--hmac-key-file', default=None, help='Require HMAC-SHA256 signature on remote commands using this local key file (>= 32 chars)')
     args = parser.parse_args()
     if args.action == 'install':
         install(args)

@@ -34,7 +34,7 @@
   - space 后端的本地拒绝（路径不支持、请求体非法、模型不允许）现在计入错误统计和趋势，请求体超限返回 413，与 relay 路径一致。
 - **批量管理账号**：「总览 › 全部账号」每行有勾选框和“全选”，选中后可一次性暂停调度、恢复调度、检测，或用“批量设置”改并发、推理档、模型被替换时的处理。批量设置里留空 / “不修改”的项，每个账号保持原值（`settings` 管理端操作现在接受只传部分字段）。批量操作逐个执行，可中途停止、只重试失败的。“模型启停…”可以在选中的所有账号上启用或停用整个系列或单个模型，目录里没有该系列的账号自动跳过；停用前会确认。顺带修复：页面内确认框会被拉伸到整屏高度。
 - **控制台界面重做**：去掉英文小标题、导航编号和大段说明；配色改为中性灰；空间余额和个人额度放到总览账号列表下面；账号设置页把常用项放前面，账号方案、旧套餐自动开窗口、最近 GPT 请求收进“更多”；模型单价收进折叠区；未登录时不再显示账号切换和刷新按钮。状态措辞改成直白说法（如“未接管”→“未接入 sub2api”，“个人额度已过期”→“个人额度待更新”）。修正：余额为 0 的空间不再显示“用这个空间付费”按钮（点了也会立刻回落到个人额度）。
-- **新增删除空间和转让空间**（网页后台「运行概览 › 空间额度 › 管理空间」）：所有者可以删除空间（必须输入空间名确认；云端空间走 `DELETE …/allocation`，电脑上的空间走 `DELETE …/space`），也可以把空间转让给一个现有成员（对方接受前可撤回）；被转让的账号可以接受或拒绝。路由与请求体照官方客户端 0.0.850，只用 access token。新增管理端操作 `space-members` / `space-delete` / `space-transfer`，宿主机与容器两层白名单都已放行；8787 对外端口仍只转发 `/v2` 读请求。见 [SPACE-CREDIT.md](SPACE-CREDIT.md)。
+- **新增删除空间和转让空间**（网页后台「运行概览 › 空间额度 › 管理空间」）：所有者可以删除空间（必须输入空间名确认；云端空间走 `DELETE …/allocation`，电脑上的空间走 `DELETE …/space`），也可以把空间转让给一个现有成员（对方接受前可撤回）；被转让的账号可以接受或拒绝。路由与请求体照官方客户端 0.0.850，只用 access token。新增管理端操作 `space-members` / `space-delete` / `space-transfer`，宿主机与容器两层白名单都已放行；8787 对外端口仍只转发 `/v2` 读请求。见 [SPACE-CREDIT.md](docs/SPACE-CREDIT.md)。
 - **修复账号被反复 PAUSE、客户端报 `No available accounts`**：推理请求遇到上游 `403` 时，旧版不看内容就当成凭证失效，清掉设备票据并冷却 30 秒。这 30 秒里该账号的所有请求和健康探测都报 `Mirasim device ticket cooling down`，于是被 PAUSE；sub2api 在多个账号间换号重试同一条请求，几个账号会同时被锁。现在 403 会先读响应体：只有内容指向票据、token、签名或登录时才作废票据，否则保留票据并返回带上游原因的 503（仍不透传 403）。`401` 和控制路由（`/v1/models` 等）的 403 行为不变。
 - 上游 401/403 告警现在附带路径、模型、请求结构摘要、`x-mirasim-error` 和上游错误内容；转发前就失败的请求（例如票据冷却）也会记一行日志。实测上游对「claude agent 但不像 Claude Code 的请求」会回 `403 permission_denied: this client is not supported`，这正是线上 403 的来源。
 - **DeepSeek 带 tools 的请求**：2026-11-29 实测（直连 relay，以及官方客户端 0.0.850 自己的 dsh 会话）上游对任何带非空 `tools` 的 deepseek 请求回 `404 model_unavailable`，与 `max_tokens`、推理参数、`client_version`、User-Agent、agent 都无关；不带工具的请求 200，所以 sub2api 账号测试能通而 dsh 不行。桥接器不再对这类 404 做降级重试（三步降级从不碰 tools，只会每个账号多打 3 次上游），而是一次返回，错误信息说明原因，并带 `x-mirasim-bridge-hint: deepseek-tools-unavailable` 响应头。上游恢复后无需改配置。
@@ -107,14 +107,14 @@
 - **清理重复代码/文档与加固门禁**：清理 `lib/space-gateway.js`、`mirasim-bridge.js`、`tests/space-backend.test.js`、`README.md`、`CHANGELOG.md`、`.gitignore` 中历史重复落盘块，并将 `lib/space-*.js` 纳入 `tests/no-duplicate-definitions.test.js`。
 
 ## 0.9.6 — 2026-11-01（空间会话复用）
-- 修正文档中「tools 完全不可用」的说法：`prompt` 帧确实没有 `tools` 字段，但网关有独立的 MCP 通道——`saveMcp` 可给空间注册 MCP server（实测注册 `filesystem` 后 `servers` 立即出现、`removeMcp` 后回到空），工具能力由此获得。桥接器不自动注册：那会改动空间持久状态，多调用方场景也无法决定装什么。见 [空间后端](SPACE-BACKEND.md)。
+- 修正文档中「tools 完全不可用」的说法：`prompt` 帧确实没有 `tools` 字段，但网关有独立的 MCP 通道——`saveMcp` 可给空间注册 MCP server（实测注册 `filesystem` 后 `servers` 立即出现、`removeMcp` 后回到空），工具能力由此获得。桥接器不自动注册：那会改动空间持久状态，多调用方场景也无法决定装什么。见 [空间后端](docs/SPACE-BACKEND.md)。
 - **新增 `space.session_reuse`（默认 false）**：开启后复用上一个回合的 `sessionKey`，只付一次约 19k tokens 的 agent 基线。代价是上下文跨请求累积，只在「每个请求都是同一个人」的单用户部署里开启。
 - 安全阀：`effectiveConcurrency(cfg) > 1` 时自动退回 `sessionKey: null`。host 按 sessionKey 广播 patch 帧且不带 clientRef，两个并发回合共用一个会话会互相收到对方文本（实测出现过 `"AB"+"CD"` 混流），所以复用与并发互斥。
 - 新增回归 2 项：开关语义、并发时自动退回、非法值校验、记忆只在开启时生效。
 
 ## 0.9.5 — 2026-11-01（空间后端：用空间额度跑 Claude）
 
-- **新增 `backend: "space"`**：把 Anthropic `/v1/messages` 翻译成**云空间里的一次 agent 回合**，费用从空间额度扣。这是继 `session`、`relay` 之后的第三个后端，配置见 `space: { node_id, gateway_url, workdir, turn_timeout_ms }`。详见 [空间后端](SPACE-BACKEND.md)。
+- **新增 `backend: "space"`**：把 Anthropic `/v1/messages` 翻译成**云空间里的一次 agent 回合**，费用从空间额度扣。这是继 `session`、`relay` 之后的第三个后端，配置见 `space: { node_id, gateway_url, workdir, turn_timeout_ms }`。详见 [空间后端](docs/SPACE-BACKEND.md)。
 - **通道不是 HTTP**：`POST /v2/gateway/session` 换短期 JWT → 连 `wss://relay.mirasim.ai/v2/gateway/ws` → 首帧 `gatewayAuth` → 发 `prompt` 帧 → 收 `appendText` / `phase:done`。实测一次 `claude-opus-5-5` 回合后空间 `used` 上涨、个人 `/v1/limits` 同分钟一个数没动；单次扣费**不可精确预测**（5 个 haiku 回合最终只落 8 点，分两批、间隔 45 秒）。
 - **语义差别如实暴露，不假装等价**：这是 agent 回合，调用方的 `tools` / `tool_choice` 被丢弃、永不返回 `tool_use`、`stop_reason` 恒为 `end_turn`；每次请求开新 `sessionKey` 并把历史拍平成 prompt，因此**每次约 19–20k tokens 的 agent 基线**计入 input。被丢弃的字段写进响应头 `X-Mirasim-Dropped`，不静默消失。靠 `tool_use` 驱动的客户端走此后端会退化。
 - 接口：`POST /v1/messages`（支持流式）、`POST /v1/messages/count_tokens`（**本地估算**，不真发回合）、`GET /v1/models`（网关 catalog）、`GET /v1/limits`（`{personal, space}` 双段，失败给 null 不编造）。其余路径 400。
@@ -129,7 +129,7 @@
 
 ## 未发布 — 2026-11-01（wire format 对齐验证）
 - 把官方桌面客户端的签名内核（`cc_sign` / `cc_seal` / `cc_canonical` 的 wasm）原样存入 `lib/vendor/cc.wasm`，新增 `tests/official-wire-format.test.js` 用它做标准答案：canonical 字符串、加密信封、Ed25519 签名三项**逐字节比对通过**，信封内外 header 划分与官方 `RSi`/`Brc` 规则一致。
-- 新增 [WIRE-FORMAT.md](WIRE-FORMAT.md) 记录比对了什么、怎么复现，以及仍未解决的部分：relay 对推理请求仍返回 `401 device_signature (missing_headers)`。已排除 deviceId、credential 来源、5 个客户端版本、call id 位置、meta 补全、改用官方 wasm 签名/封印、以及桌面端实时凭证等因素。
+- 新增 [WIRE-FORMAT.md](docs/WIRE-FORMAT.md) 记录比对了什么、怎么复现，以及仍未解决的部分：relay 对推理请求仍返回 `401 device_signature (missing_headers)`。已排除 deviceId、credential 来源、5 个客户端版本、call id 位置、meta 补全、改用官方 wasm 签名/封印、以及桌面端实时凭证等因素。
 - 历史流量（`~/.mirasim/traffic/`）显示 claude 请求曾成功 2328 次，最后一次成功为 2026-10-05，之后全部失败——上游行为变化，非本地回归。
 - 验证：273 项 Node 回归（新增 4 项）、66 项 Python、68 项自测、打包 114 文件含 wasm。
 
@@ -149,7 +149,7 @@
 - 新增 CLI：`space-credit [nodeId] [--raw]`。
 - 新增管理端操作 `space-credit`（`{account?, node?}`），宿主机与容器两层白名单同步放行，按只读操作处理。
 - 安全性：`nodeId` 只接受 `pc-…`/`space-…`/`alloc_…` 形状，且**先做百分号解码再校验**——测试发现 `a%2F..%2Fb` 原本能绕成正则合法值，已修复并加回归，防止桥接器变成任意路径代理。
-- 边界：不提供充值、转账、改 payer、改上限；`can.toggle`/`can.set_caps`/`can.transfer` 仅作为上游事实透出。详见 [空间额度说明](SPACE-CREDIT.md)。
+- 边界：不提供充值、转账、改 payer、改上限；`can.toggle`/`can.set_caps`/`can.transfer` 仅作为上游事实透出。详见 [空间额度说明](docs/SPACE-CREDIT.md)。
 - 验证：261 项 Node 回归（新增 8 项）、66 项 Python 测试、68 项自测通过；对 `relay.mirasim.ai` 实测确认 `/v1/limits` 忽略空间参数、`space-316be` 账本返回 `balance 1182 / funded 1250 / used 68`、空空间返回 `space_empty`。
 
 ## 0.9.2 — 2026-10-24（local_only）
@@ -183,7 +183,7 @@
 - **登录失效可重新登录**：刷新令牌被永久拒绝（4xx / `invalid_grant` 等）时标记 `reauth_required` 并跳过冷却；账号页新增「登录状态」卡片，可为该账号重新授权，**只替换凭证文件**，账号名/分组/并发不变，旧凭证留作 `setting.previous.json`，新凭证原子写入并热加载，无需重启。429/5xx 仍按临时失败退避。
 - 宿主部署工具（`deploy-agent.py`、`install-panel.py`）文件清单同步新增的三个 web 资源，避免升级后宿主机后台 404。
 - 修复 `.dockerignore` 漏掉 `lib/roster.js`：构建上下文是白名单，宿主机测试全绿但镜像缺少该模块，容器启动即 `Cannot find module`。新增 `tests/docker-context.test.js`，读取真实 require 图与 `index.html` 的资源引用，静态校验构建上下文完整性。
-- 验证：237 项 Node 回归、58 项 Python 测试、68 项自测通过。新增五类门禁长期生效：`design-tokens`（对比度/主题对齐）、`a11y-static`（结构/label/禁止阻塞对话框）、`panel-assets`（资源存在/304/gzip）、`reauth`（永久拒绝 vs 临时失败）、`docker-context`（构建上下文完整性）。详见 [UPGRADE-0.9.0.md](UPGRADE-0.9.0.md)。
+- 验证：237 项 Node 回归、58 项 Python 测试、68 项自测通过。新增五类门禁长期生效：`design-tokens`（对比度/主题对齐）、`a11y-static`（结构/label/禁止阻塞对话框）、`panel-assets`（资源存在/304/gzip）、`reauth`（永久拒绝 vs 临时失败）、`docker-context`（构建上下文完整性）。详见 [UPGRADE-0.9.0.md](docs/UPGRADE-0.9.0.md)。
 - 未验证：`adaptive_effort` 的线上线格式与 `/v1/chat/completions` 的真实推理响应——账号共享额度用尽，所有推理请求在请求体校验前即返回 429。真实浏览器与屏幕阅读器的人工走查也尚未进行。
 
 ## 0.8.10 — 2026-10-24（本地升级包，未发布）
@@ -194,7 +194,7 @@
 - 新增 `lib/roster.js` 解析 `/v1/model-roster`：`served` / `withdrawn` / `agents` / 每模型 `effort`、`pricing`、`quotaFactor`、`contextWindow`、`maxOutput`、`inputModalities` / `cli.minVersion` / `version`，未知字段丢弃，缓存 10 分钟。模型目录页显示档位与上下文规格；`/v1/models` 失败时改用 roster 的可路由集合，不再整页报错。
 - 区分上游 429 的三种成因：共享额度用尽（`credit_exhausted_shared` / `x-mirasim-error: mirasim-router:quota_exhausted` / `x-router-failure: quota; scope=account`）、限流、凭证被拒。额度用尽不再被报成“上游不可用”，账号保持注册但标为不健康，后台显示“共享额度用尽 · N分”并保留 `retry-after`；健康循环在此时用 roster 确认 relay 与凭证存活。诊断导出新增只含枚举值的 `relay` 块，不导出上游自由文本。
 - 实测确认控制接口 `/v1/models`、`/v1/limits`、`/v1/model-roster` 不校验请求签名，`/v1/device/session` 校验；桥接器现有签名规范被接受，`x-mirasim-client` 取值不被校验，因此 `relay.client_version` 保持不变，未改用新版桌面客户端的 NUL 连接签名规范（实测被当前 relay 拒绝）。
-- 本地包包含下方 2026-10-06 的已有 GPT 兼容修复。升级步骤见 [UPGRADE-0.8.10.md](UPGRADE-0.8.10.md)。
+- 本地包包含下方 2026-10-06 的已有 GPT 兼容修复。升级步骤见 [UPGRADE-0.8.10.md](docs/archive/UPGRADE-0.8.10.md)。
 - 验证：200 项 Node 回归、58 项 Python 测试、67 项自测通过；本地 mock 上游验证超过 8 MB 的 Messages、Responses、compact 请求完整转发，以及定长/分块上传的字节边界、旧配置、按账号隔离和运行中调整；另用 mock relay 复现 `/v1/models` 429 共享额度用尽而 roster 仍 200 的组合，验证分类、缓存、健康循环与面板回退。对 `relay.mirasim.ai` 的真实调用确认 roster 内容、签名接受性与 429 分类。未验证真实服务器或上游的大请求上限，也未在额度恢复后重测推理。
 
 ## 未发布 — 2026-10-06

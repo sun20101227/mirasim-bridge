@@ -2,19 +2,19 @@
 
 把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.11.0**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
 
-**最近变更**见 [CHANGELOG.md](CHANGELOG.md)。从 0.8.x 升到 0.9.x 前请读 [0.9.0 升级说明](UPGRADE-0.9.0.md)——宿主机后台必须一起更新。GPT 接入见 [CODEX.md](CODEX.md)，流式排障见 [STREAM-TROUBLESHOOTING.md](STREAM-TROUBLESHOOTING.md)，用量统计见 [USAGE.md](USAGE.md)，会员与窗口见 [MEMBERSHIP-WINDOWS.md](MEMBERSHIP-WINDOWS.md)，空间额度/后端见 [SPACE-CREDIT.md](SPACE-CREDIT.md) · [SPACE-BACKEND.md](SPACE-BACKEND.md)。已不适用当前版本的旧设计与旧升级说明归档在 [docs/archive/](docs/archive/)。
+**最近变更**见 [CHANGELOG.md](CHANGELOG.md)。从 0.8.x 升到 0.9.x 前请读 [0.9.0 升级说明](docs/UPGRADE-0.9.0.md)——宿主机后台必须一起更新。GPT 接入见 [CODEX.md](docs/CODEX.md)，流式排障见 [STREAM-TROUBLESHOOTING.md](docs/STREAM-TROUBLESHOOTING.md)，用量统计见 [USAGE.md](docs/USAGE.md)，会员与窗口见 [MEMBERSHIP-WINDOWS.md](docs/MEMBERSHIP-WINDOWS.md)，空间额度/后端见 [SPACE-CREDIT.md](docs/SPACE-CREDIT.md) · [SPACE-BACKEND.md](docs/SPACE-BACKEND.md)。已不适用当前版本的旧设计与旧升级说明归档在 [docs/archive/](docs/archive/)。
 
-**无需 SSH，在对话或 GitHub 里触发升级：**见 [REMOTE-CONTROL.md](REMOTE-CONTROL.md)。服务器主动读取升级指令，无需公网管理端口。已安装的旧版部署工具需要通过云厂商网页终端/服务器面板更新一次；这里不能凭空接入一个没有远程控制通道的服务器。
+**无需 SSH，在对话或 GitHub 里触发升级：**见 [REMOTE-CONTROL.md](docs/REMOTE-CONTROL.md)。服务器主动读取升级指令，无需公网管理端口。已安装的旧版部署工具需要通过云厂商网页终端/服务器面板更新一次；这里不能凭空接入一个没有远程控制通道的服务器。
 
-专用管理后台：将宿主机 **8790** 反代为 HTTPS 域名，打开 `/panel` 可查看全部账号的调度状态与真实 Mirasim 额度、按账号暂停/恢复、模型启停/测试，使用 Google/GitHub 授权、邮箱验证码或 JSON 凭证导入添加账号（默认托管到当前 bridge），并一键升级/回退（含宿主机后台）。先通过网页终端安装一次后台，操作见 [PANEL.md](PANEL.md)。8787 的单 bridge 页面仅提供部分功能。
+专用管理后台：将宿主机 **8790** 反代为 HTTPS 域名，打开 `/panel` 可查看全部账号的调度状态与真实 Mirasim 额度、按账号暂停/恢复、模型启停/测试，使用 Google/GitHub 授权、邮箱验证码或 JSON 凭证导入添加账号（默认托管到当前 bridge），并一键升级/回退（含宿主机后台）。先通过网页终端安装一次后台，操作见 [PANEL.md](docs/PANEL.md)。8787 的单 bridge 页面仅提供部分功能。
 
-**以后不想手动上传 ZIP：**见 [NETWORK-DEPLOY.md](NETWORK-DEPLOY.md)。一次性安装宿主机部署工具后，可用带独立密钥的 HTTP 接口拉取固定发布源并更新镜像，失败尝试回退。源码与发布入口：[GitHub](https://github.com/sun20101227/mirasim-bridge) · [最新版本](https://github.com/sun20101227/mirasim-bridge/releases/latest)。服务器仍需按说明接入一次。
+**以后不想手动上传 ZIP：**见 [NETWORK-DEPLOY.md](docs/NETWORK-DEPLOY.md)。一次性安装宿主机部署工具后，可用带独立密钥的 HTTP 接口拉取固定发布源并更新镜像，失败尝试回退。源码与发布入口：[GitHub](https://github.com/sun20101227/mirasim-bridge) · [最新版本](https://github.com/sun20101227/mirasim-bridge/releases/latest)。服务器仍需按说明接入一次。
 
-**已部署 0.7.x 的用户请按 [UPGRADE-0.8.0.md](docs/archive/UPGRADE-0.8.0.md) 升级**（更早版本先看 [UPGRADE-0.5.0.md](UPGRADE-0.5.0.md)）。新增账号操作见 [ACCOUNTS.md](ACCOUNTS.md)。
+**已部署 0.7.x 的用户请按 [UPGRADE-0.8.0.md](docs/archive/UPGRADE-0.8.0.md) 升级**（更早版本先看 [UPGRADE-0.5.0.md](docs/UPGRADE-0.5.0.md)）。新增账号操作见 [ACCOUNTS.md](docs/ACCOUNTS.md)。
 
-本版参考 [KIDA-MNESIA/cpa-plugin-mirasim](https://github.com/KIDA-MNESIA/cpa-plugin-mirasim) 移植了设备签名、加密元数据、票据缓存、token 刷新、GPT Responses/compact 和额度查询，见 [RELAY.md](RELAY.md) 与 [许可说明](THIRD-PARTY-NOTICES.md)。
+本版参考 [KIDA-MNESIA/cpa-plugin-mirasim](https://github.com/KIDA-MNESIA/cpa-plugin-mirasim) 移植了设备签名、加密元数据、票据缓存、token 刷新、GPT Responses/compact 和额度查询，见 [RELAY.md](docs/RELAY.md) 与 [许可说明](THIRD-PARTY-NOTICES.md)。
 
-**保持原版、使用配套容器请读 [DOCKER.md](DOCKER.md)**；原生 systemd 部署见 [DEPLOY.md](DEPLOY.md)。变更记录见 [CHANGELOG.md](CHANGELOG.md)。[DESIGN.md](DESIGN.md) 保留历史实验，运行方式与默认参数以本 README、示例配置和当前代码为准。
+**保持原版、使用配套容器请读 [DOCKER.md](docs/DOCKER.md)**；原生 systemd 部署见 [DEPLOY.md](docs/DEPLOY.md)。变更记录见 [CHANGELOG.md](CHANGELOG.md)。[DESIGN.md](docs/DESIGN.md) 保留历史实验，运行方式与默认参数以本 README、示例配置和当前代码为准。
 
 ## 验证范围
 
@@ -32,7 +32,7 @@
 
 0.5.0 通过 67 项自测、82 项 Node 回归；涵盖独立 OAuth profile、额度同步、DeepSeek 禁用策略、Kimi 终止帧/超时/并发限制。真实第二个 Google 账号授权和 Linux 容器运行仍需服务器验收；自动测试使用模拟 OAuth。
 
-0.4.1 通过 67 项自测和 55 项离线回归；新增故障场景、真实控制接口结果及未验收边界见 [AUDIT.md](AUDIT.md)。
+0.4.1 通过 67 项自测和 55 项离线回归；新增故障场景、真实控制接口结果及未验收边界见 [AUDIT.md](docs/AUDIT.md)。
 
 0.4.2 全量 62 项 Node 测试和 67 项自测通过，含容器初始化、配置更新、健康检查；两份模板通过官方 Compose CLI 离线校验。当前工作机没有 Docker Engine，尚未实际构建/运行容器；Linux 的文件权限、网络和真实流量仍需服务器验收。
 
@@ -71,7 +71,7 @@ node mirasim-bridge.js doctor
 node mirasim-bridge.js serve
 ```
 
-需要 Node ≥18；relay 模式只要求有效的 token、refresh token 和 Ed25519 设备私钥。**桌面 `mrs1:` 加密文件须先在原机导出，私有 ZIP 自动处理**。session 模式另需 `server.cjs` 和服务用户 PATH 内的 `claude`。无需为桥接器执行 `npm install`。
+需要 Node ≥ 18（`relay` / `session` 后端）；`space` 后端使用内置 `WebSocket`，需要 **Node ≥ 22**（官方 Docker 镜像已使用 Node 22）。relay 模式只要求有效的 token、refresh token 和 Ed25519 设备私钥。**桌面 `mrs1:` 加密文件须先在原机导出，私有 ZIP 自动处理**。session 模式另需 `server.cjs` 和服务用户 PATH 内的 `claude`。无需为桥接器执行 `npm install`。
 
 ## 配置
 

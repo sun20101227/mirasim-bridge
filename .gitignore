@@ -1,6 +1,8 @@
 # 含凭证，绝不提交
 config.json
 setting.json
+setting.previous.json
+*.previous.json
 *.refresh-lock
 setting.json.*.tmp
 private/

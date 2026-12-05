@@ -12,17 +12,15 @@ import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-ASSETS = {'/panel': ('index.html', 'text/html'), '/panel/': ('index.html', 'text/html'),
-          '/panel/app.js': ('app.js', 'text/javascript'), '/panel/state.js': ('state.js', 'text/javascript'),
-          '/panel/dom.js': ('dom.js', 'text/javascript'), '/panel/icons.js': ('icons.js', 'text/javascript'),
-          '/panel/api.js': ('api.js', 'text/javascript'),
-          '/panel/theme.js': ('theme.js', 'text/javascript'), '/panel/filters.js': ('filters.js', 'text/javascript'),
-          '/panel/overview.js': ('overview.js', 'text/javascript'), '/panel/accounts.js': ('accounts.js', 'text/javascript'),
-          '/panel/models.js': ('models.js', 'text/javascript'), '/panel/usage.js': ('usage.js', 'text/javascript'),
-          '/panel/logs.js': ('logs.js', 'text/javascript'), '/panel/release.js': ('release.js', 'text/javascript'),
-          '/panel/palette.js': ('palette.js', 'text/javascript'), '/panel/style.css': ('style.css', 'text/css'),
-          '/panel/tokens.css': ('tokens.css', 'text/css'), '/panel/modal.js': ('modal.js', 'text/javascript'),
-          '/panel/undo.js': ('undo.js', 'text/javascript'), '/panel/icon.png': ('icon.png', 'image/png')}
+def _load_manifest():
+    here = Path(__file__).resolve().parent
+    for candidate in (here / 'manifest.json', here.parent / 'manifest.json'):
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding='utf-8'))
+    raise FileNotFoundError('manifest.json not found alongside panel-host.py')
+
+
+ASSETS = {route: tuple(spec) for route, spec in _load_manifest()['panel_assets'].items()}
 SECURITY_HEADERS = {'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
                     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"}
 HOST_OPERATIONS = {'targets', 'deployment', 'events', 'release/check', 'release/follow-latest',
@@ -562,23 +560,24 @@ def handler(agent, token, fallback, persist, bridge_call=None):
                 return super().do_GET()
             file, mime = ASSETS[route]
             full = asset_web_dir() / file
-            if file == 'index.html':
-                # The shell names the asset URLs; never cache it or the page keeps loading old files.
-                try:
-                    raw = full.read_bytes().replace(b'data-mode="bridge"', b'data-mode="host"')
-                except OSError:
-                    self.warn_missing(file)
-                    return self.not_found()
-                headers = {'Content-Type': mime + '; charset=utf-8', 'Content-Length': str(len(raw)), 'Cache-Control': 'no-store', **SECURITY_HEADERS}
-                self.send_response(200)
-                for key, value in headers.items(): self.send_header(key, value)
-                self.end_headers()
-                return self.wfile.write(raw)
             try:
                 entry = load_asset(full)
             except OSError:
                 self.warn_missing(file)
                 return self.not_found()
+            if file == 'index.html':
+                # The shell names the asset URLs; browsers must never cache it, while
+                # the host reuses the stat-cached bytes in memory.
+                with _asset_lock:
+                    raw = entry.get('host_raw')
+                    if raw is None:
+                        raw = entry['raw'].replace(b'data-mode="bridge"', b'data-mode="host"')
+                        entry['host_raw'] = raw
+                headers = {'Content-Type': mime + '; charset=utf-8', 'Content-Length': str(len(raw)), 'Cache-Control': 'no-store', **SECURITY_HEADERS}
+                self.send_response(200)
+                for key, value in headers.items(): self.send_header(key, value)
+                self.end_headers()
+                return self.wfile.write(raw)
             # Text assets are compressed for clients that accept it, so the response varies on that header.
             compressible = mime.startswith('text/')
             headers = {'Content-Type': (mime if mime.startswith('image/') else mime + '; charset=utf-8'),

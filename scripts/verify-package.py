@@ -18,17 +18,19 @@ def verify(archive):
             digest, relative = line.split('  ', 1)
             if relative.startswith('/') or '..' in relative.split('/') or '\\' in relative:
                 raise ValueError('Invalid archive path')
-            if relative.startswith('private/') or relative in ('config.json', 'setting.json', '.env', 'state.json'):
-                raise ValueError('Private configuration in source archive')
+            if (relative.startswith('private/')
+                    or relative in ('config.json', 'setting.json', 'setting.previous.json', '.env', 'state.json')
+                    or relative.endswith('.previous.json')
+                    or relative.endswith('.wasm')):
+                raise ValueError('Private or proprietary file in source archive: ' + relative)
             name = 'mirasim-bridge/' + relative
             data = bundle.read(name)
             if hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError('Hash mismatch: ' + relative)
             original = (root / relative).read_bytes()
             # Binary assets are compared byte for byte; text is normalised the same way
-            # package.ps1 writes it (BOM stripped, CRLF folded). `.wasm` joins `.png`
-            # here: the crypto core vendored from the desktop client is not text.
-            binary = relative.endswith('.png') or relative.endswith('.wasm')
+            # package.ps1 writes it (BOM stripped, CRLF folded).
+            binary = relative.endswith('.png')
             expected = original if binary else original.decode('utf-8-sig').replace('\r\n', '\n').encode('utf-8')
             if data != expected:
                 raise ValueError('Source bytes differ: ' + relative)

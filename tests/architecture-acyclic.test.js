@@ -93,6 +93,11 @@ test('lib/panel.js and scripts/* do not import mirasim-bridge.js, and lib/client
   assert.ok(!clientDeps.includes('lib/accounts.js'), 'lib/clients.js must not import lib/accounts.js');
   assert.ok(!clientDeps.includes('lib/panel.js'), 'lib/clients.js must not import lib/panel.js');
   assert.ok(!clientDeps.includes('lib/proxy.js'), 'lib/clients.js must not import lib/proxy.js');
+  const libFiles = fs.readdirSync(path.join(root, 'lib')).filter((f) => f.endsWith('.js')).map((f) => `lib/${f}`);
+  for (const rel of libFiles) {
+    const bad = localRequires(rel).filter((dep) => dep.startsWith('scripts/'));
+    assert.deepEqual(bad, [], `${rel} must not depend upward on scripts/*`);
+  }
 });
 
 test('lib/session-backend.js is not loaded on require(mirasim-bridge) or relay resolveTarget', (t) => {

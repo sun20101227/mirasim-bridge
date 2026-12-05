@@ -846,7 +846,7 @@ Linux 代码路径已写但**从未在 Linux 上执行过**（开发机是 Windo
 到手一台 Linux 后跑 `selftest` + `discover` 即可在 30 秒内证伪或确认。
 - **环境**：`%TEMP%\sub2api-src` 浅克隆留存可复查；本机 node v22.23.1；
   本机存在 Mirasim 安装痕迹（`%LOCALAPPDATA%\@mirasimdesktop-updater`、`%APPDATA%\@mirasim`）。
-- **历史版本**：v3 全文保留在 [docs/archive/DESIGN.v3.md](docs/archive/DESIGN.v3.md)。
+- **历史版本**：v3 全文保留在 [docs/archive/DESIGN.v3.md](archive/DESIGN.v3.md)。
 - **一次性探针**（非交付件，可删）：`exp-keepalive.js`（保活形态与稳定性）、
   `exp-probe.js` / `exp-probe2.js`（relay 请求形状规则）。
 
