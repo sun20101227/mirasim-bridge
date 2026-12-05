@@ -3,6 +3,16 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), os = require('node:os'), path = require('node:path'), http = require('node:http');
 const { normalizeResponses, aggregateResponses } = require('../lib/responses');
+const {
+  chatCompletionsToMessages,
+  responsesToMessages,
+  messagesJsonToChatCompletion,
+  messagesJsonToResponse,
+  pipeMessagesToChatCompletions,
+  pipeMessagesToResponses,
+} = require('../lib/openai-messages');
+const { Readable, Writable } = require('node:stream');
+const { finished } = require('node:stream/promises');
 const { createCredential } = require('../lib/login');
 const b = require('../mirasim-bridge');
 const frame = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
@@ -180,4 +190,242 @@ test('real bridge routes preserve GPT state and abort late reported model substi
   mode='late';result=await call({...request,stream:true});
   assert.match(result.raw,/upstream_stream_model_fallback/);assert.doesNotMatch(result.raw,/response.completed/);
   assert.equal(ctx.counters.fallback,1);assert.equal(calls,3,'no silent replay');
+});
+
+test('chatCompletionsToMessages & responsesToMessages harden tool ordering, pairing, empty content, schemas and data URIs', () => {
+  const cfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  cfg.constraints.disabled_models = [];
+
+  // Out-of-order parallel tool results, interleaved user text, duplicate tool result, missing tool result, and orphan tool result.
+  const chat = chatCompletionsToMessages({
+    model: 'deepseek-flash',
+    stop: [],
+    temperature: Number.NaN,
+    tools: [
+      { type: 'web_search_preview', name: 'ignored_builtin' },
+      { type: 'function', function: { name: 'alpha', parameters: {} } },
+      { type: 'function', function: { name: 'beta', parameters: { properties: { x: { type: 'number' } } } } },
+    ],
+    tool_choice: { type: 'required' },
+    messages: [
+      { role: 'tool', tool_call_id: 'orphan_0', content: 'stale output' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'check image' },
+          { type: 'image_url', image_url: { url: 'data:image/png;charset=utf-8;base64,iVBOR\nw0KGgo=' } },
+          { type: 'image_url', image_url: { url: 'data:text/plain,not-base64' } },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          { id: 'c1', type: 'function', function: { name: 'alpha', arguments: 'not valid json' } },
+          { id: 'c2', type: 'function', function: { name: 'beta', arguments: '{"x":2}' } },
+          { id: 'c3', type: 'function', function: { name: 'alpha', arguments: '' } },
+        ],
+      },
+      { role: 'user', content: 'extra note' },
+      { role: 'tool', tool_call_id: 'c2', content: 'r2a' },
+      { role: 'tool', tool_call_id: 'c1', content: 'r1' },
+      { role: 'tool', tool_call_id: 'c2', content: 'r2b' },
+      { role: 'tool', tool_call_id: 'c_unknown', content: 'unmatched' },
+    ],
+  }).body;
+
+  assert.equal('stop_sequences' in chat, false);
+  assert.equal('temperature' in chat, false);
+  assert.deepEqual(chat.tools.map((t) => [t.name, t.input_schema.type]), [['alpha', 'object'], ['beta', 'object']]);
+  assert.deepEqual(chat.tool_choice, { type: 'any' });
+  // Orphan leading tool converted to text and merged with first user turn; multi-line base64 preserved; non-base64 data URI dropped.
+  assert.equal(chat.messages[0].role, 'user');
+  assert.equal(chat.messages[0].content[0].type, 'text');
+  assert.match(chat.messages[0].content[0].text, /orphan_0/);
+  assert.deepEqual(chat.messages[0].content[2], {
+    type: 'image',
+    source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+  });
+  assert.equal(chat.messages[0].content.length, 3);
+  // Malformed/empty arguments fall back to {}.
+  assert.deepEqual(chat.messages[1].content.map((c) => c.input), [{}, { x: 2 }, {}]);
+  // User turn after assistant tool_use has tool_result blocks first in exact tool_use order [c1, c2, c3],
+  // merged duplicate c2, synthesized error tool_result for missing c3, then user text and orphan text.
+  const turn2 = chat.messages[2].content;
+  assert.deepEqual(turn2.slice(0, 3), [
+    { type: 'tool_result', tool_use_id: 'c1', content: 'r1' },
+    { type: 'tool_result', tool_use_id: 'c2', content: 'r2a\nr2b' },
+    { type: 'tool_result', tool_use_id: 'c3', content: '', is_error: true },
+  ]);
+  assert.equal(turn2[3].type, 'text');
+  assert.equal(turn2[3].text, 'extra note');
+  assert.match(turn2[4].text, /c_unknown/);
+
+  // tool_choice without tools must be omitted; system-only / empty user / empty string input survive sanitizeMessagesRequest.
+  const sysOnly = chatCompletionsToMessages({
+    model: 'deepseek-flash',
+    tool_choice: 'auto',
+    messages: [{ role: 'system', content: 'only sys' }],
+  }).body;
+  assert.equal(sysOnly.tool_choice, undefined);
+  const sanSys = b.sanitizeMessagesRequest(sysOnly, cfg);
+  assert.equal(sanSys.error, null);
+  assert.equal(sanSys.body.messages.length, 1);
+  assert.equal(sanSys.body.messages[0].content[0].text, ' ');
+
+  const leadingAssistant = chatCompletionsToMessages({
+    model: 'deepseek-flash',
+    messages: [{ role: 'assistant', content: 'hello' }, { role: 'user', content: '' }],
+  }).body;
+  assert.equal(leadingAssistant.messages[0].role, 'user');
+  assert.equal(leadingAssistant.messages[2].content[0].text, ' ');
+  assert.equal(b.sanitizeMessagesRequest(leadingAssistant, cfg).error, null);
+
+  const emptyResp = responsesToMessages({ model: 'deepseek-flash', input: '', tool_choice: 'none' }).body;
+  assert.equal(emptyResp.tool_choice, undefined);
+  assert.equal(b.sanitizeMessagesRequest(emptyResp, cfg).error, null);
+
+  const respTools = responsesToMessages({
+    model: 'deepseek-flash',
+    input: [
+      { type: 'message', role: 'user', content: 'run' },
+      { type: 'function_call', call_id: 'fc1', name: 'a', arguments: '' },
+      { type: 'function_call', id: 99, name: 'b', arguments: '{bad' },
+      { type: 'message', role: 'user', content: 'note' },
+      { type: 'function_call_output', call_id: 'fc1', output: 'ok' },
+    ],
+  }).body;
+  assert.equal(respTools.messages[2].content[0].type, 'tool_result');
+  assert.equal(respTools.messages[2].content[0].tool_use_id, 'fc1');
+  assert.equal(respTools.messages[2].content[1].type, 'tool_result');
+  assert.equal(respTools.messages[2].content[1].is_error, true);
+  assert.equal(respTools.messages[2].content[2].text, 'note');
+});
+
+test('translated Messages streams handle zero-arg tools, stray deltas, usage preservation, missing stops, and same-chunk errors', async () => {
+  const sse = (type, payload = {}) => Buffer.from(`event: ${type}\ndata: ${JSON.stringify({ type, ...payload })}\n\n`);
+  const collect = async (pipe, chunks, opts = {}) => {
+    let out = '';
+    const sink = new Writable({ write(c, _, cb) { out += c.toString('utf8'); cb(); } });
+    await pipe(Readable.from(chunks), sink, opts);
+    await finished(sink);
+    return out;
+  };
+
+  // Zero-arg tool_use (only empty partial_json), pre-populated input tool_use without stop,
+  // stray input_json_delta for unknown block index, non-empty start text/thinking, and null/0 input_tokens in message_delta.
+  const chunks = [
+    sse('message_start', { message: { id: 'msg_z1', model: 'deepseek-flash', usage: { input_tokens: 40, cache_read_input_tokens: 10 } } }),
+    sse('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: 'init-think' } }),
+    sse('content_block_stop', { index: 0 }),
+    sse('content_block_start', { index: 1, content_block: { type: 'text', text: 'hi' } }),
+    sse('content_block_stop', { index: 1 }),
+    sse('content_block_stop', { index: 1 }), // duplicate stop must be idempotent
+    sse('content_block_start', { index: 2, content_block: { type: 'tool_use', id: 'toolu_zero', name: 'pwd', input: {} } }),
+    sse('content_block_delta', { index: 2, delta: { type: 'input_json_delta', partial_json: '' } }),
+    sse('content_block_delta', { index: 99, delta: { type: 'input_json_delta', partial_json: '{"corrupt":true}' } }),
+    sse('content_block_stop', { index: 2 }),
+    sse('content_block_start', { index: 3, content_block: { type: 'tool_use', id: 'toolu_pre', name: 'echo', input: { msg: 'ok' } } }),
+    // Deliberately omit content_block_stop for index 3.
+    sse('message_delta', { delta: {}, usage: { input_tokens: 0, output_tokens: 7 } }),
+    sse('message_stop'),
+  ];
+
+  const chatRaw = await collect(pipeMessagesToChatCompletions, chunks, { model: 'deepseek-flash' });
+  const chatFrames = chatRaw.trim().split('\n\n').map((f) => f.replace(/^data: /, '')).filter((f) => f !== '[DONE]').map((f) => JSON.parse(f));
+  const argByIdx = new Map();
+  for (const frame of chatFrames) {
+    for (const tc of frame.choices?.[0]?.delta?.tool_calls || []) {
+      argByIdx.set(tc.index, (argByIdx.get(tc.index) || '') + (tc.function?.arguments || ''));
+    }
+  }
+  assert.equal(argByIdx.get(0), '{}');
+  assert.equal(argByIdx.get(1), '{"msg":"ok"}');
+  assert.doesNotMatch(chatRaw, /corrupt/);
+  assert.match(chatRaw, /"reasoning_content":"init-think"/);
+  assert.match(chatRaw, /"content":"hi"/);
+  const finishFrame = chatFrames.find((f) => f.choices?.[0]?.finish_reason);
+  assert.equal(finishFrame.choices[0].finish_reason, 'tool_calls');
+  const usageFrame = chatFrames.find((f) => f.usage);
+  assert.equal(usageFrame.usage.prompt_tokens, 50);
+  assert.equal(usageFrame.usage.completion_tokens, 7);
+
+  const respRaw = await collect(pipeMessagesToResponses, chunks, { model: 'deepseek-flash' });
+  const respEvents = respRaw.trim().split('\n\n').map((f) => JSON.parse(f.split('\n').find((l) => l.startsWith('data: ')).slice(6)));
+  const completed = respEvents.find((e) => e.type === 'response.completed');
+  assert.equal(completed.response.output.length, 3, 'duplicate stop ignored and unclosed block finalized');
+  assert.equal(completed.response.output[0].content[0].text, 'hi');
+  assert.equal(completed.response.output[1].arguments, '{}');
+  assert.equal(completed.response.output[2].arguments, '{"msg":"ok"}');
+  assert.equal(completed.response.usage.input_tokens, 50);
+  assert.equal(completed.response.usage.output_tokens, 7);
+
+  // message_start + error in the SAME chunk must fail BEFORE calling begin() (no premature HTTP 200).
+  const sameChunkErr = Buffer.concat([
+    sse('message_start', { message: { id: 'msg_e1', model: 'deepseek-flash' } }),
+    sse('error', { error: { type: 'invalid_request_error', code: 'invalid_value', param: 'messages', message: 'bad' } }),
+  ]);
+  for (const pipe of [pipeMessagesToChatCompletions, pipeMessagesToResponses]) {
+    let began = false;
+    const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+    await assert.rejects(
+      pipe(Readable.from([sameChunkErr]), sink, { begin: () => { began = true; } }),
+      (err) => err.code === 'upstream_stream_error' && err.status === 400
+    );
+    assert.equal(began, false, 'same-chunk error must not commit streaming headers');
+  }
+
+  // Non-streaming helpers guard non-string tool id, string input, missing stop_reason, and negative usage.
+  const chatObj = messagesJsonToChatCompletion({
+    id: 'msg_n1', model: 'deepseek-flash',
+    content: [{ type: 'tool_use', id: 123, name: 'run', input: '{"a":1}' }],
+    usage: { input_tokens: -5, output_tokens: 3 },
+  });
+  assert.equal(chatObj.choices[0].finish_reason, 'tool_calls');
+  assert.equal(chatObj.choices[0].message.tool_calls[0].function.arguments, '{"a":1}');
+  assert.equal(chatObj.usage.prompt_tokens, 0);
+  const respObj = messagesJsonToResponse({
+    id: 'msg_n2', model: 'deepseek-flash',
+    content: [{ type: 'tool_use', id: 123, name: 'run', input: null }],
+  });
+  assert.equal(respObj.output[0].arguments, '{}');
+  assert.match(respObj.output[0].id, /^fc_call_/);
+});
+
+test('normalizeResponses & aggregateResponses handle null fields, BOM, call_id matching, partial merges, and error priority', () => {
+  // normalizeResponses handles null instructions, null reasoning, and null namespace description.
+  const norm = normalizeResponses({
+    model: 'gpt-6-astra',
+    input: 'hi',
+    instructions: null,
+    reasoning: null,
+    tools: [{ type: 'namespace', name: 'ns', description: null, tools: [] }],
+  }, { defaultEffort: '' }).body;
+  assert.equal(norm.instructions, '');
+  assert.equal('reasoning' in norm, false);
+  assert.equal(norm.tools[0].description, '');
+
+  // aggregateResponses strips leading BOM and rejects non-strings cleanly.
+  assert.equal(aggregateResponses('\uFEFF{"object":"response","status":"completed","output":[]}').status, 'completed');
+  assert.throws(() => aggregateResponses(null), /Invalid Responses payload/);
+
+  // Non-object items in output_item.done or terminal.output do not throw TypeError;
+  // function_call matched by call_id is merged without duplication; partial nulls/empty arrays do not clobber completed data.
+  const reasoningDone = { type: 'reasoning', id: 'rs-1', encrypted_content: 'keep-me', summary: [{ type: 'summary_text', text: 'plan' }] };
+  const reasoningPartial = { type: 'reasoning', id: 'rs-1', status: 'completed', encrypted_content: null, summary: [] };
+  const toolDone = { type: 'function_call', call_id: 'call-9', name: 'lookup', arguments: '{"q":"a"}' };
+  const toolTerminal = { type: 'function_call', call_id: 'call-9', status: 'completed', arguments: '' };
+  const raw = frame({ type: 'response.output_item.done', output_index: 0, item: reasoningDone })
+    + frame({ type: 'response.output_item.done', output_index: 1, item: toolDone })
+    + frame({ type: 'response.output_item.done', output_index: 2, item: null })
+    + frame({ type: 'response.completed', response: { object: 'response', status: 'completed', output: [null, reasoningPartial, toolTerminal] } });
+  const agg = aggregateResponses(raw);
+  assert.equal(agg.output.length, 2);
+  assert.deepEqual(agg.output[0], { type: 'reasoning', id: 'rs-1', encrypted_content: 'keep-me', summary: [{ type: 'summary_text', text: 'plan' }], status: 'completed' });
+  assert.deepEqual(agg.output[1], { type: 'function_call', call_id: 'call-9', name: 'lookup', arguments: '{"q":"a"}', status: 'completed' });
+
+  // First actionable 400 error is preserved when followed by a generic response.failed.
+  const err400 = frame({ type: 'error', error: { type: 'invalid_request_error', code: 'invalid_value', param: 'input', message: 'bad' } })
+    + frame({ type: 'response.failed', response: { status: 'failed' } });
+  assert.throws(() => aggregateResponses(err400), (err) => err.status === 400 && err.upstream?.code === 'invalid_value');
 });
