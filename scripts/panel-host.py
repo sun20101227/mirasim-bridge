@@ -278,7 +278,7 @@ class Console:
 
     def _post_bridge(self, endpoint, operation, data):
         body = json.dumps(data).encode('utf-8')
-        conn = http.client.HTTPConnection(endpoint['host'], endpoint['port'], timeout=45)
+        conn = http.client.HTTPConnection(endpoint['host'], endpoint['port'], timeout=55)
         try:
             conn.request(
                 'POST',
@@ -522,8 +522,6 @@ class Console:
                     self.agent.compose(target, 'stop', 'bridge', timeout=210)
                 result = {'completed': True}
             else:
-                if op in ('login/start', 'login/complete', 'login/status', 'login/cancel', 'account/import', 'profiles') and name != 'main':
-                    raise ValueError('Add profiles through the main account')
                 if op in ('login/start', 'account/import'):
                     data = self.login_options(data)
                 result = self.bridge(self.target(name), op, data)

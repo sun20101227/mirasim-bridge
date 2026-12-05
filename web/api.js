@@ -16,8 +16,18 @@ export async function api(operation, data = {}, target = state.selection.selecte
     body: JSON.stringify(state.auth.host ? { operation, target, data } : data),
     signal: Signal && typeof Signal.timeout === 'function' ? Signal.timeout(operation === 'stop' ? 230000 : 60000) : undefined,
   });
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error || `HTTP ${response.status}`);
+  let result = null;
+  let invalidJson = false;
+  if (typeof response.text === 'function') {
+    const raw = await response.text();
+    if (raw) {
+      try { result = JSON.parse(raw); } catch { invalidJson = true; }
+    }
+  } else {
+    try { result = await response.json(); } catch { invalidJson = true; }
+  }
+  if (!response.ok) throw Error((result && typeof result.error === 'string' && result.error) || `HTTP ${response.status}`);
+  if (invalidJson || result === null) throw Error('服务返回了非 JSON 响应，请检查反向代理或服务状态');
   return result;
 }
 

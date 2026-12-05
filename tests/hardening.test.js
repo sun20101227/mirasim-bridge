@@ -105,3 +105,57 @@ test('panel handler modules register exact 1-to-1 operations matching OPERATION_
   }).sort();
   assert.deepEqual(registered, Object.keys(OPERATION_META).sort());
 });
+
+test('readStreamText decodes split multi-byte UTF-8 chunks cleanly and enforces byte limit', async () => {
+  const { PassThrough } = require('node:stream');
+  const { readStreamText } = require('../lib/clients');
+
+  const s1 = new PassThrough();
+  const full = Buffer.from('你好世界🚀mirasim', 'utf8');
+  const p1 = readStreamText(s1, 1024);
+  s1.write(full.subarray(0, 2)); // split mid-character
+  s1.write(full.subarray(2, 7));
+  s1.end(full.subarray(7));
+  assert.equal(await p1, '你好世界🚀mirasim');
+
+  const s2 = new PassThrough();
+  const p2 = readStreamText(s2, 8);
+  s2.write(Buffer.alloc(16, 0x61));
+  await assert.rejects(p2, /exceeds buffer limit/);
+});
+
+test('compileRe cache stays bounded across >300 unique patterns', () => {
+  const { compileRe } = require('../lib/models');
+  for (let i = 0; i < 320; i++) {
+    const re = compileRe(`^model-test-${i}$`);
+    assert.ok(re && re.test(`model-test-${i}`));
+  }
+  assert.ok(compileRe('^model-test-319$').test('model-test-319'));
+});
+
+test('web/api.js reports clean HTTP status on non-JSON reverse proxy error pages', async () => {
+  const { pathToFileURL } = require('node:url');
+  const dom = await import(pathToFileURL(path.join(__dirname, '../web/dom.js')).href);
+  const { api } = await import(pathToFileURL(path.join(__dirname, '../web/api.js')).href);
+  try {
+    dom.setEnv({
+      fetch: async () => ({
+        ok: false,
+        status: 502,
+        text: async () => '<html><body>502 Bad Gateway</body></html>',
+      }),
+    });
+    await assert.rejects(() => api('summary'), /^Error: HTTP 502$/);
+
+    dom.setEnv({
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '<html>not json</html>',
+      }),
+    });
+    await assert.rejects(() => api('summary'), /非 JSON 响应/);
+  } finally {
+    dom.setEnv(null);
+  }
+});

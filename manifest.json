@@ -43,6 +43,7 @@
     "lib/panel-models.js",
     "lib/panel-space.js",
     "lib/proxy.js",
+    "lib/proxy-space.js",
     "lib/quota.js",
     "lib/relay.js",
     "lib/responses.js",

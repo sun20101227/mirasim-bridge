@@ -399,6 +399,27 @@ test('Content-Length > limit fails fast with 413 and Connection: close without b
   assert.match(chunkedRaw, /request_too_large/);
   assert.ok(chunkedElapsed < 500, `expected chunked 413 socket to close promptly, took ${chunkedElapsed}ms`);
   assert.equal(ctx.inflight, 0);
+
+  // Unterminated chunked stream exceeding replay_buffer_mb must fail fast WITHOUT waiting for 0\r\n\r\n.
+  const t2 = Date.now();
+  const streamingRaw = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write('POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n');
+      const chunk = 'b'.repeat(1200 * 1024);
+      sock.write(chunk.length.toString(16) + '\r\n' + chunk + '\r\n');
+      // Deliberately omit the terminating `0\r\n\r\n` chunk!
+    });
+    let out = '';
+    sock.on('data', (c) => { out += c.toString('utf8'); });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+  });
+  const streamingElapsed = Date.now() - t2;
+  assert.match(streamingRaw, /^HTTP\/1\.1 413 /);
+  assert.match(streamingRaw, /\r\nconnection: close\r\n/i);
+  assert.match(streamingRaw, /request_too_large/);
+  assert.ok(streamingElapsed < 500, `expected unterminated chunked 413 to fail fast, took ${streamingElapsed}ms`);
+  assert.equal(ctx.inflight, 0);
 });
 
 test('SpaceGateway caps handshake is event-driven (no setInterval polling, < 48ms)', async () => {
