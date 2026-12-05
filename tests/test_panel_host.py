@@ -689,3 +689,54 @@ class PanelHostTests(unittest.TestCase):
             proc.wait(timeout=5)
             proc.stdout.close()
             proc.stderr.close()
+
+    def test_panel_host_imports_and_serves_without_manifest_after_legacy_upgrade(self):
+        # Simulates the first upgrade hop from a <= v0.11.0 deploy-agent, which copies
+        # deploy-agent.py, panel-host.py and web/* into /opt/mirasim-deploy WITHOUT manifest.json.
+        root = Path(__file__).parents[1]
+        expected_manifest = json.loads((root / 'manifest.json').read_text(encoding='utf-8'))
+        expected_assets = {route: tuple(spec) for route, spec in expected_manifest['panel_assets'].items()}
+
+        with tempfile.TemporaryDirectory(prefix='mirasim-legacy-opt-') as opt_tmp:
+            opt_dir = Path(opt_tmp) / 'opt'
+            opt_dir.mkdir()
+            shutil.copyfile(root / 'scripts/panel-host.py', opt_dir / 'panel-host.py')
+            shutil.copytree(root / 'web', opt_dir / 'web')
+            # Add non-allowlisted / dot files to verify the fallback ignores them.
+            (opt_dir / 'web' / '.secret').write_text('no', encoding='utf-8')
+            (opt_dir / 'web' / 'notes.txt').write_text('no', encoding='utf-8')
+            self.assertFalse((opt_dir / 'manifest.json').exists())
+            self.assertFalse((opt_dir.parent / 'manifest.json').exists())
+
+            legacy_spec = importlib.util.spec_from_file_location('panel_host_legacy_hop', opt_dir / 'panel-host.py')
+            legacy_mod = importlib.util.module_from_spec(legacy_spec)
+            legacy_spec.loader.exec_module(legacy_mod)
+
+            self.assertEqual(legacy_mod.ASSETS, expected_assets)
+            self.assertNotIn('/panel/.secret', legacy_mod.ASSETS)
+            self.assertNotIn('/panel/notes.txt', legacy_mod.ASSETS)
+
+            cls = legacy_mod.handler(self.agent, 'a' * 64, m.handler(self.agent, 'b' * 64), m.atomic_json)
+            server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                c.request('GET', '/panel')
+                r = c.getresponse()
+                body = r.read().decode('utf-8')
+                c.close()
+                self.assertEqual(r.status, 200)
+                self.assertIn('data-mode="host"', body)
+
+                c2 = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                c2.request('GET', '/panel/app.js')
+                r2 = c2.getresponse()
+                r2.read()
+                c2.close()
+                self.assertEqual(r2.status, 200)
+                self.assertIn('text/javascript', r2.getheader('Content-Type') or '')
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()

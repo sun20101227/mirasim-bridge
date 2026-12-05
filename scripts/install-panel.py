@@ -46,7 +46,7 @@ def main():
     manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     files = {}
     for dest_name, container_path in manifest['host_service_files'].items():
-        rel = container_path.removeprefix('/app/')
+        rel = container_path[5:] if container_path.startswith('/app/') else container_path
         files[dest_name] = source / rel
     for spec in manifest['panel_assets'].values():
         web_name = 'web/' + spec[0]

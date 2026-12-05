@@ -35,6 +35,23 @@ ALLOWED_HOST_SERVICE_FILES = {
     'manifest.json': '/app/manifest.json',
 }
 WEB_ASSET_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+FALLBACK_WEB_EXTENSIONS = {'.html', '.js', '.css', '.png'}
+
+
+def _fallback_host_files(host_dir=None):
+    files = {
+        'deploy-agent.py': '/app/scripts/deploy-agent.py',
+        'panel-host.py': '/app/scripts/panel-host.py',
+        'manifest.json': '/app/manifest.json',
+    }
+    base = Path(host_dir) if host_dir is not None else Path(__file__).resolve().parent
+    web_dir = base / 'web' if (base / 'web').is_dir() else base.parent / 'web'
+    if web_dir.is_dir():
+        for entry in sorted(web_dir.iterdir()):
+            if entry.is_file() and WEB_ASSET_NAME_RE.fullmatch(entry.name) and entry.suffix.lower() in FALLBACK_WEB_EXTENSIONS:
+                web_name = 'web/' + entry.name
+                files.setdefault(web_name, '/app/' + web_name)
+    return files
 
 
 def _host_files_from_manifest(manifest):
@@ -64,10 +81,8 @@ def _load_host_files():
     path = _manifest_path()
     if path is not None:
         return _host_files_from_manifest(json.loads(path.read_text(encoding='utf-8')))
-    # Standalone curl invocation (e.g. `enable-remote` from a temp file without a repo checkout).
-    return {'deploy-agent.py': '/app/scripts/deploy-agent.py',
-            'panel-host.py': '/app/scripts/panel-host.py',
-            'manifest.json': '/app/manifest.json'}
+    # Standalone invocation or first upgrade hop from a pre-manifest host agent.
+    return _fallback_host_files()
 
 
 HOST_FILES = _load_host_files()
@@ -416,11 +431,30 @@ class Agent:
             # Stage the NEW image's manifest first so newly added web assets are
             # installed atomically on the first upgrade instead of needing a second deploy.
             manifest_dest = stage / 'manifest.json'
-            self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
-            manifest_raw = manifest_dest.read_bytes()
-            if not manifest_raw:
-                raise ValueError('Release image is missing a host file')
-            target_files = _host_files_from_manifest(json.loads(manifest_raw.decode('utf-8')))
+            has_manifest = True
+            try:
+                self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
+            except DeploymentError as exc:
+                if exc.code != 'docker_operation_failed':
+                    raise
+                # Older pre-manifest release image (<= v0.11.0): fall back to known host files.
+                has_manifest = False
+                if manifest_dest.exists():
+                    manifest_dest.unlink()
+            if has_manifest:
+                manifest_raw = manifest_dest.read_bytes()
+                if not manifest_raw:
+                    raise ValueError('Release image is missing a host file')
+                target_files = _host_files_from_manifest(json.loads(manifest_raw.decode('utf-8')))
+            else:
+                local_manifest = self.host_dir / 'manifest.json'
+                if local_manifest.is_file():
+                    base_files = _host_files_from_manifest(json.loads(local_manifest.read_text(encoding='utf-8')))
+                elif _manifest_path() is not None:
+                    base_files = HOST_FILES
+                else:
+                    base_files = _fallback_host_files(self.host_dir)
+                target_files = {k: v for k, v in base_files.items() if k != 'manifest.json'}
             for name, source in target_files.items():
                 if name == 'manifest.json':
                     continue
@@ -515,21 +549,25 @@ class Agent:
         items, projects = [], set()
         for target in self.targets:
             resolved = json.loads(self.compose(target, 'config', '--format', 'json'))
-            if resolved['services']['bridge']['image'] != LOCAL_IMAGE:
-                raise ValueError('This updater requires the standard mirasim-bridge:local image tag')
-            if resolved['name'] in projects:
-                raise ValueError('Targets must refer to separate Compose projects')
-            projects.add(resolved['name'])
+            bridge_cfg = (resolved.get('services') or {}).get('bridge') if isinstance(resolved, dict) else None
+            if not isinstance(bridge_cfg, dict) or bridge_cfg.get('image') != LOCAL_IMAGE:
+                raise DeploymentError('nonstandard_image')
+            project_name = resolved.get('name')
+            if not isinstance(project_name, str) or project_name in projects:
+                raise DeploymentError('duplicate_compose_project')
+            projects.add(project_name)
             container = self.compose(target, 'ps', '-q', 'bridge')
             if not container:
                 continue  # Preserve intentionally stopped accounts.
             if not re.fullmatch(r'[0-9a-f]{12,64}', container):
-                raise ValueError('Expected one bridge container per target')
+                raise DeploymentError('multiple_bridge_containers')
             info = json.loads(self.run(['docker', 'inspect', '--format', '{{json .}}', container]))
-            if info['State']['Running']:
+            if isinstance(info, list):
+                info = info[0] if info else {}
+            if isinstance(info, dict) and (info.get('State') or {}).get('Running'):
                 items.append({'target': dict(target), 'image': info['Image']})
         if not items:
-            raise ValueError('No running bridge targets; finish initial setup first')
+            raise DeploymentError('no_running_targets')
         # A rollback tags this id back onto LOCAL_IMAGE, so it must resolve before
         # any container is touched. Normally it does — the running container was
         # started from that tag. It can be missing when the tag was pruned, the
@@ -638,7 +676,10 @@ class Agent:
             if restart:
                 self.schedule_service_restart(job)
         except Exception as exc:
-            self.save(failure=self.failure_detail(step, exc, target))
+            detail = self.failure_detail(step, exc, target)
+            # Log only local enums + exception class to journald; never subprocess output or URLs.
+            print(f"Deployment failed: step={detail['step']} target={detail.get('target', 'host')} code={detail['code']} type={type(exc).__name__}", flush=True)
+            self.save(failure=detail)
             if changed:
                 self.rollback()
             else:
@@ -869,6 +910,20 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
     finally:
         if tmp.exists():
             tmp.unlink()
+    manifest_src = _manifest_path()
+    if manifest_src is not None and manifest_src != destination.parent / 'manifest.json':
+        manifest_dest = destination.parent / 'manifest.json'
+        m_tmp = manifest_dest.with_name(manifest_dest.name + '.' + secrets.token_hex(8) + '.tmp')
+        try:
+            fd = os.open(str(m_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(manifest_src.read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(m_tmp, manifest_dest)
+        finally:
+            if m_tmp.exists():
+                m_tmp.unlink()
     atomic_json(config_file, config)
     run(['systemctl', 'restart', 'mirasim-deploy.service'])
     run(['systemctl', 'is-active', '--quiet', 'mirasim-deploy.service'])

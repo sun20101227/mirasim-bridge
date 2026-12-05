@@ -41,6 +41,10 @@ export const errors = {
   container_missing: '容器不存在',
   image_missing: '镜像不存在',
   rollback_tag_ambiguous: '多个账号的镜像不一致，无法确定回退点',
+  nonstandard_image: 'Compose 镜像标签不是 mirasim-bridge:local',
+  duplicate_compose_project: '多个账号指向了同一个 Compose 项目',
+  multiple_bridge_containers: '目标存在多个 bridge 容器',
+  no_running_targets: '没有正在运行的 bridge 容器',
   disk_full: '磁盘空间不足',
   permission_denied: '权限不足',
   docker_unavailable: 'Docker 服务不可用',
@@ -74,6 +78,10 @@ export async function deployment() {
     }
     const REMEDIES = {
       rollback_tag_ambiguous: '多个账号当前运行在不同镜像上，无法安全地自动选一个作为回退点。请先把这些账号统一到同一镜像（或逐个升级），再重试。自动挑选会破坏其他账号的回退能力，所以这里不做猜测。',
+      nonstandard_image: '宿主机 Compose 文件中的 bridge 镜像名不是标准的 mirasim-bridge:local。请确认 compose.yaml（及各账号 compose 文件）里的 image 为 mirasim-bridge:local 后重试。',
+      duplicate_compose_project: '/etc/mirasim-deploy/config.json 中有两个账号解析到了同一个 Compose 项目名，请检查各目标的 compose 文件和 .env 中的 COMPOSE_PROJECT_NAME。',
+      multiple_bridge_containers: '同一个 Compose 目标下存在多个 bridge 容器，请先清理重复或残留容器后重试。',
+      no_running_targets: '当前没有正在运行的 bridge 容器，无法记录升级快照。请先在宿主机或概览页启动主账号 bridge 容器后再重试升级。',
     };
     const remedy = [s.failure, ...(s.recovery_errors || [])].map((f) => f && REMEDIES[f.code]).find(Boolean);
     if (remedy) box.append(node('span', remedy, 'warn-text'));

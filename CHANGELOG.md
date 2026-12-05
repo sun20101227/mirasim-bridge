@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.11.2 — 2026-12-05
+
+升级说明：修复从 `0.11.0` 及更早版本网页一键升级后的宿主机重启兼容性问题，并增强 `snapshot`（记录原容器）失败诊断；请直接升级到 `0.11.2`（跳过 `0.11.1`）。
+
+- **修复旧版宿主机一键升级重启崩溃（关键修复）**：
+  - 从 `≤ 0.11.0` 升级时，旧版 `deploy-agent.py` 仅复制 `deploy-agent.py`、`panel-host.py` 与 `web/*`，尚未复制 `manifest.json`。`0.11.1` 的 `scripts/panel-host.py` 在导入时强依赖 `manifest.json` 会触发 `FileNotFoundError` 导致 `mirasim-deploy.service` 重启失败。
+  - 现 `scripts/panel-host.py` 在 `manifest.json` 尚未落盘的首跳升级窗口内自动按白名单扩展名扫描 `web/*` 启动并正常提供 `/panel` 服务，并在下次升级或 `install-panel.py` / `enable-remote` 时自然落盘 `manifest.json`。
+  - `scripts/deploy-agent.py` 的 `stage_host_files()` 兼容降级/部署不含 `/app/manifest.json` 的旧版镜像；`scripts/install-panel.py` 移除 Python 3.9+ 专属的 `str.removeprefix` 以兼容 Python 3.8。
+- **记录原容器（`snapshot`）精准诊断**：
+  - 将 `snapshot()` 原本笼统报错为 `操作失败`（`operation_failed`）的 4 类校验拆分出明确错误码与中文排查提示：`no_running_targets`、`nonstandard_image`、`duplicate_compose_project`、`multiple_bridge_containers`，并在 `journalctl` 打印无敏感信息的单行失败摘要（step/target/code/type）。
+
 ## 0.11.1 — 2026-12-05
 
 升级说明：沿用原有网页一键升级即可，现有配置与凭证完全兼容；本版同步刷新宿主机管理台并引入 `manifest.json` 统一资源清单，后续新增前端模块可在单次升级中一步生效。

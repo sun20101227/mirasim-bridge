@@ -519,6 +519,61 @@ class HostSelfUpdateTests(DeploymentTests):
         self.assertEqual(agent.status()['phase'], 'failed')
         self.assertEqual((self.host / 'deploy-agent.py').read_text(), 'OLD_AGENT = 1\n')
 
+    def test_stage_host_files_falls_back_when_older_image_lacks_manifest(self):
+        agent = self.agent()
+        orig_run = agent.run
+
+        def without_manifest(args, timeout=180):
+            if args[:2] == ['docker', 'cp'] and args[2].endswith(':/app/manifest.json'):
+                raise m.DeploymentError('docker_operation_failed')
+            return orig_run(args, timeout)
+
+        agent.run = without_manifest
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'succeeded')
+        self.assertEqual((self.host / 'deploy-agent.py').read_bytes(), b'NEW_AGENT = 2\n')
+        self.assertEqual((self.host / 'web' / 'app.js').read_bytes(), b'new app')
+        self.assertFalse((self.host / 'manifest.json').exists())
+
+    def test_snapshot_reports_specific_actionable_codes(self):
+        # 1. No running bridge targets
+        agent = self.agent()
+        orig = agent.run
+        agent.run = lambda args, **kw: '' if args[-3:] == ['ps', '-q', 'bridge'] else orig(args, **kw)
+        agent.deploy()
+        self.assertEqual(agent.status()['failure'], {'step': 'snapshot', 'code': 'no_running_targets'})
+
+        # 2. Non-standard image tag in compose.yaml
+        agent = self.agent()
+        orig = agent.run
+        agent.run = lambda args, **kw: (
+            json.dumps({'name': 'main', 'services': {'bridge': {'image': 'ghcr.io/custom:latest'}}})
+            if args[-3:] == ['config', '--format', 'json'] else orig(args, **kw)
+        )
+        agent.deploy()
+        self.assertEqual(agent.status()['failure'], {'step': 'snapshot', 'code': 'nonstandard_image'})
+
+        # 3. Multiple bridge containers for one target
+        agent = self.agent()
+        orig = agent.run
+        agent.run = lambda args, **kw: ('a' * 64 + '\n' + 'b' * 64) if args[-3:] == ['ps', '-q', 'bridge'] else orig(args, **kw)
+        agent.deploy()
+        self.assertEqual(agent.status()['failure'], {'step': 'snapshot', 'code': 'multiple_bridge_containers'})
+
+        # 4. Duplicate Compose project name across two targets
+        self.cfg['targets'] = [
+            {'name': 'main', 'compose_file': 'compose.yaml'},
+            {'name': 'second', 'compose_file': 'compose.profile.yaml', 'env_file': '.env.second'},
+        ]
+        agent = self.agent()
+        orig = agent.run
+        agent.run = lambda args, **kw: (
+            json.dumps({'name': 'same-project', 'services': {'bridge': {'image': m.LOCAL_IMAGE}}})
+            if args[-3:] == ['config', '--format', 'json'] else orig(args, **kw)
+        )
+        agent.deploy()
+        self.assertEqual(agent.status()['failure'], {'step': 'snapshot', 'code': 'duplicate_compose_project'})
+
 
 @unittest.skipUnless(shutil.which('node'), 'Node needed to execute the real readiness probe')
 class ReadinessProbeTests(unittest.TestCase):

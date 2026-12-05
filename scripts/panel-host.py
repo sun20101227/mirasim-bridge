@@ -12,15 +12,38 @@ import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-def _load_manifest():
+_FALLBACK_ASSET_MIMES = {
+    '.html': 'text/html',
+    '.js': 'text/javascript',
+    '.css': 'text/css',
+    '.png': 'image/png',
+}
+_ASSET_NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+
+
+def _load_assets():
     here = Path(__file__).resolve().parent
     for candidate in (here / 'manifest.json', here.parent / 'manifest.json'):
         if candidate.is_file():
-            return json.loads(candidate.read_text(encoding='utf-8'))
-    raise FileNotFoundError('manifest.json not found alongside panel-host.py')
+            data = json.loads(candidate.read_text(encoding='utf-8'))
+            return {route: tuple(spec) for route, spec in data['panel_assets'].items()}
+    # First upgrade hop from a pre-manifest host agent (<= v0.11.0) installs
+    # deploy-agent.py, panel-host.py and web/* before manifest.json exists on disk.
+    # Discover web/* with a strict extension allowlist so the service restarts cleanly.
+    assets = {'/panel': ('index.html', 'text/html'), '/panel/': ('index.html', 'text/html')}
+    web_dir = here / 'web' if (here / 'web').is_dir() else here.parent / 'web'
+    if web_dir.is_dir():
+        for entry in sorted(web_dir.iterdir()):
+            if not entry.is_file() or not _ASSET_NAME_RE.fullmatch(entry.name):
+                continue
+            mime = _FALLBACK_ASSET_MIMES.get(entry.suffix.lower())
+            if not mime or entry.name == 'index.html':
+                continue
+            assets['/panel/' + entry.name] = (entry.name, mime)
+    return assets
 
 
-ASSETS = {route: tuple(spec) for route, spec in _load_manifest()['panel_assets'].items()}
+ASSETS = _load_assets()
 SECURITY_HEADERS = {'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
                     'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"}
 HOST_OPERATIONS = {'targets', 'deployment', 'events', 'release/check', 'release/follow-latest',
