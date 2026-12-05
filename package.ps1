@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-$root = $PSScriptRoot
+$root = $PSScriptRoot.TrimEnd('\', '/')
 $dist = Join-Path $root 'dist'
 [System.IO.Directory]::CreateDirectory($dist) | Out-Null
 $version = (& node (Join-Path $root 'mirasim-bridge.js') --version).Trim()
@@ -31,15 +31,15 @@ $testFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -Recurse -Fi
     Sort-Object FullName |
     ForEach-Object { $_.FullName.Substring($root.Length + 1).Replace('\', '/') })
 $sourceFiles = @(
-    $manifestData.package_root_files +
-    $manifestData.lib_modules +
-    $manifestData.container_scripts +
-    $manifestData.extra_scripts +
-    $webFiles.ToArray() +
-    $manifestData.licenses +
-    $manifestData.workflows +
-    $docFiles +
-    $testFiles
+    @($manifestData.package_root_files) +
+    @($manifestData.lib_modules) +
+    @($manifestData.container_scripts) +
+    @($manifestData.extra_scripts) +
+    @($webFiles.ToArray()) +
+    @($manifestData.licenses) +
+    @($manifestData.workflows) +
+    @($docFiles) +
+    @($testFiles)
 ) | Select-Object -Unique
 
 function Get-ByteHash([byte[]]$Bytes) {

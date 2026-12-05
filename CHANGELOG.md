@@ -1,5 +1,26 @@
 # 变更记录
 
+## 0.11.1 — 2026-12-05
+
+升级说明：沿用原有网页一键升级即可，现有配置与凭证完全兼容；本版同步刷新宿主机管理台并引入 `manifest.json` 统一资源清单，后续新增前端模块可在单次升级中一步生效。
+
+- **安全与合规加固**：
+  - 将官方桌面端专有二进制 `cc.wasm` 移出公开仓库、Docker 构建上下文与源码发布包；离线字节级比对改为按需读取 `MIRASIM_OFFICIAL_WASM` 或被 `.gitignore` 忽略的 `private/cc.wasm`，并新增打包与构建上下文防回流门禁。
+  - 将重登生成的旧凭证备份 `setting.previous.json` 纳入 `.gitignore` 与源码包黑名单，并改用 `0o600` 原子临时文件写入。
+  - 远控升级支持可选独立 HMAC-SHA256 验签（`DEPLOY_COMMAND_HMAC_KEY` / `enable-remote --hmac-key-file`），解耦 Git 分支写入权限与宿主机 root 升级授权（向后兼容旧配置）。
+  - 新增 [.github/workflows/ci.yml](.github/workflows/ci.yml)，在 `push` 到 `main` 与 `pull_request` 时自动执行全量 Node/Python 回归、自测、`install.sh` 语法检查与源码包校验。
+- **单一清单与宿主机一步升级**：
+  - 引入 [manifest.json](manifest.json) 作为唯一真相源，统一驱动 `lib/panel.js`、`scripts/panel-host.py`、`scripts/deploy-agent.py`、`scripts/install-panel.py`、`package.ps1`、`install.sh` 及静态回归门禁（补齐此前漏扫描的 `lib/openai-messages.js`）。
+  - `scripts/deploy-agent.py` 的 `stage_host_files()` 改为先提取并严格校验新镜像内的 `/app/manifest.json`（拦截路径穿越），一步完成新增前端资源的暂存、安装与回退。
+- **热路径、可靠性与架构继续打磨**：
+  - 修复未终止 chunked 超限请求在超过 `replay_buffer_mb` 时持续占满并发名额直到 `requestTimeout` 的问题，现立即暂停读取并返回 `413` + `Connection: close`。
+  - `.refresh-lock` 写入持锁 `{ pid, at }`，支持进程异常退出后的 PID 存活性与超时自愈回收，且绝不误抢存活进程持有的 `pendingLock`。
+  - 为 `backend=space` 补齐 Node ≥ 22 内置 `WebSocket` 显式校验（覆盖 `SpaceGateway`、`validateConfig`、`doctor` 与 `install.sh`），并顺手补齐 `doctor` 缺失的 `space` 后端分支。
+  - 将 `lib/panel.js` 拆分为无环域模块 `lib/panel-{accounts,models,space,login}.js`（登录/导入链路改用异步 `fs.promises`），抽出 `lib/proxy-space.js` 与按需懒加载的 `lib/selftest.js`，消除 `lib -> scripts` 反向依赖并在架构测试中永久锁定；`index.html` 在桥接器与宿主机侧均启用 stat 缓存（保留浏览器 `no-store`）。
+  - `readStreamText()` 改用原始 `Buffer` 聚合解码、`compileRe` 正则缓存设 256 条上限、健康巡检中 `refreshMembership` 与 `refreshSpaceCredit` 以及 Space `/v1/limits` 改为并发请求；`web/api.js` 优雅处理反向代理非 JSON `502`/`504` 错误页，`panel-host.py` 上调桥接超时至 55s 并清理重复校验。
+- **文档与静态门禁**：
+  - 根目录 25 份专项与历史文档收拢进 `docs/`（根目录仅保留 `README.md`、`CHANGELOG.md`、`THIRD-PARTY-NOTICES.md`）并修复全部相对链接；新增 `tests/web-dom-ids.test.js` 与 `tests/hardening.test.js` 锁定前端 DOM ID 唯一性、`$()` 引用、ESM 导入与上述加固行为。
+
 ## 0.11.0 — 2026-12-05
 
 升级说明：沿用原有网页一键升级即可，现有配置与凭证完全兼容（宿主机管理台会随升级自动更新为本地 HTTP 直连架构）。
