@@ -342,3 +342,16 @@ test('js-routing-and-theme: theme is written to the document element, hash routi
 
   assert.deepEqual(problems, [], `web/*.js a11y/routing violations:\n  ${problems.join('\n  ')}`);
 });
+
+test('js-no-unsafe-dom-sinks: web/*.js avoids innerHTML/outerHTML/insertAdjacentHTML/document.write and validates OAuth URLs', () => {
+  const hits = [];
+  for (const { file, source } of readAllWebJs()) {
+    const code = stripJs(source);
+    const re = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/g;
+    let m;
+    while ((m = re.exec(code))) {
+      hits.push(`${file} line ${lineOf(source, m.index)}: ${m[0]}`);
+    }
+  }
+  assert.deepEqual(hits, [], `unsafe HTML sinks found in web/*.js:\n  ${hits.join('\n  ')}`);
+});

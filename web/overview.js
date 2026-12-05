@@ -1,6 +1,6 @@
 import { state, identity, sameAccount, beginRead } from './state.js';
 import {
-  $, node, pill, empty, renderChanged, markRefreshed, notice, ask, stat, ms, relative, fmtUnits, label,
+  $, node, pill, empty, renderChanged, markRefreshed, cardState, notice, ask, stat, ms, relative, fmtUnits, label,
   syncAccountSwitcher, formWritable, SCHED, getDoc, getURL, getSetTimeout,
 } from './dom.js';
 import { api, scoped, guarded } from './api.js';
@@ -25,7 +25,9 @@ export function pickedRows() {
 }
 
 export function renderPicked() {
-  const n = state.fleet.picked.size, total = state.fleet.rows.length;
+  const n = state.fleet.picked.size;
+  const visible = visibleAccounts();
+  const visiblePicked = visible.filter((r) => state.fleet.picked.has(identity(r))).length;
   const countEl = $('bulk-count');
   if (countEl) countEl.textContent = n ? `已选 ${n} 个` : '勾选账号后可批量操作';
   const island = $('bulk-island');
@@ -36,8 +38,8 @@ export function renderPicked() {
   }
   const pickAll = $('pick-all');
   if (pickAll) {
-    pickAll.checked = n > 0 && n === total;
-    pickAll.indeterminate = n > 0 && n < total;
+    pickAll.checked = visible.length > 0 && visiblePicked === visible.length;
+    pickAll.indeterminate = visiblePicked > 0 && visiblePicked < visible.length;
   }
 }
 
@@ -107,7 +109,7 @@ export function renderAlerts() {
   const rows = state.fleet.rows.map((r) => ({ row: r, flags: accountFlags(r) })).filter((r) => r.flags.length);
   const counts = { reauth: 0, quota_exhausted: 0, low_quota: 0, other: 0 };
   for (const item of rows) for (const flag of item.flags) { if (flag in counts) counts[flag]++; else counts.other++; }
-  renderChanged('account-alerts', [rows.map((r) => [identity(r.row), r.row.summary.account_name, r.flags]), counts], (box) => {
+  renderChanged('account-alerts', [rows.map((r) => [identity(r.row), r.row.summary?.account_name, r.flags]), counts], (box) => {
     box.replaceChildren();
     if (!rows.length) return;
     const top = node('div', '', 'alert-summary');
@@ -123,7 +125,7 @@ export function renderAlerts() {
     for (const { row, flags } of rows.slice(0, 10)) {
       const button = node('button', '', 'account-alert');
       button.type = 'button';
-      button.append(node('b', row.summary.account_name || label(row)), node('span', flags.map((f) => FLAG_LABELS[f] || f).join(' · '), 'hint'));
+      button.append(node('b', row.summary?.account_name || label(row)), node('span', flags.map((f) => FLAG_LABELS[f] || f).join(' · '), 'hint'));
       button.addEventListener('click', guarded(async () => {
         await state.hooks.selectAccount({ target: row.target, account: row.account });
         await state.hooks.showView('accounts');
@@ -136,7 +138,7 @@ export function renderAlerts() {
 
 export function renderFleet() {
   const rows = visibleAccounts();
-  const on = state.fleet.rows.filter((r) => r.summary.sub2api?.schedulable === 'on').length;
+  const on = state.fleet.rows.filter((r) => r.summary?.sub2api?.schedulable === 'on').length;
   const few = state.fleet.rows.length <= 4;
   const alertsEl = $('account-alerts');
   if (alertsEl && alertsEl.dataset) alertsEl.dataset.few = few ? 'yes' : 'no';
@@ -147,13 +149,26 @@ export function renderFleet() {
   renderChanged('fleet', rows.map((r) => identity(r)), (box) => box.replaceChildren(
     ...(rows.length ? rows.map((r) => state.fleet.nodes.get(identity(r))) : [empty('没有匹配的账号。')])
   ));
+  renderPicked();
 }
 
 /** Every Mira account across every target: hosted accounts plus separate containers. */
 export async function fleet() {
   const doc = getDoc();
   const read = beginRead('fleet');
-  const targets = state.auth.host ? await api('targets') : [{ name: 'main' }];
+  let targets;
+  try {
+    targets = state.auth.host ? await api('targets') : [{ name: 'main' }];
+  } catch (err) {
+    if (read.valid()) {
+      cardState($('fleet')?.closest?.('.card'), 'error', {
+        message: `账号列表读取失败：${err.message}`,
+        retry: fleet,
+        guardedFn: guarded,
+      });
+    }
+    throw err;
+  }
   const rows = (await Promise.all(targets.map(async (t) => {
     try {
       const s = await api('status', { account: 'main' }, t.name);
@@ -167,6 +182,7 @@ export async function fleet() {
     }
   }))).flat();
   if (!read.valid()) return;
+  cardState($('fleet')?.closest?.('.card'), '');
   state.fleet.rows = rows;
   state.fleet.loadedAt = new Date().toISOString();
   if (!rows.some((r) => r.target === state.selection.selected.target && r.account === state.selection.selected.account)) {
@@ -177,7 +193,7 @@ export async function fleet() {
   ));
   if ($('target')) $('target').value = `${state.selection.selected.target}|${state.selection.selected.account}`;
   for (const r of rows) {
-    const id = identity(r), a = r.summary;
+    const id = identity(r), a = r.summary || {};
     if (!state.fleet.nodes.has(id)) {
       const wrap = node('div', '', 'fleet-item');
       const tick = doc.createElement('input');
@@ -310,8 +326,9 @@ export function renderLatency(latency) {
   }
 }
 
-export function spaceManage(row, primaryAction = null) {
+export function spaceManage(row, primaryAction = null, ownerScope = { ...state.selection.selected }) {
   const rowLabel = row.name || row.node_id;
+  const scope = { ...ownerScope };
   const wrap = node('div', '', 'space-manage');
   const bar = node('div', '', 'space-footer-bar');
   const toggle = node('button', '管理空间', 'quiet small');
@@ -319,16 +336,17 @@ export function spaceManage(row, primaryAction = null) {
   toggle.setAttribute('aria-expanded', 'false');
   const panel = node('div', '', 'space-manage-body');
   panel.hidden = true;
+  let loadSeq = 0;
   const reload = async () => {
-    const scope = { ...state.selection.selected };
+    const seq = ++loadSeq;
     panel.replaceChildren(node('p', '正在读取成员…', 'hint'));
     let info;
     try { info = await api('space-members', scoped({ node: row.node_id }, scope), scope.target); }
     catch (err) {
-      if (sameAccount(scope)) panel.replaceChildren(node('p', `读取成员失败：${err.message}`, 'hint'));
+      if (seq === loadSeq && sameAccount(scope)) panel.replaceChildren(node('p', `读取成员失败：${err.message}`, 'hint'));
       return;
     }
-    if (!sameAccount(scope)) return;
+    if (seq !== loadSeq || !sameAccount(scope)) return;
     const parts = [];
     const t = info.owner_transfer;
     if (t) {
@@ -418,14 +436,15 @@ export async function spaceCard(force = false) {
   if (!force && state.spaces.key === cacheKey && Date.now() - state.spaces.at < 30000) return;
   const box = $('spaces');
   if (!box) return;
+  const read = beginRead('spaces', scope);
   let data;
   try { data = await api('space-credit', scoped({}, scope), scope.target); }
   catch (err) {
-    if (!sameAccount(scope)) return;
+    if (!read.valid()) return;
     box.replaceChildren(empty(err.message.includes('relay') ? '空间额度需要 relay 后端' : `读取失败：${err.message}`));
     return;
   }
-  if (!sameAccount(scope)) return;
+  if (!read.valid()) return;
   state.spaces = { at: Date.now(), key: cacheKey };
   if ($('space-time')) $('space-time').textContent = `读取于 ${new Date().toLocaleTimeString()}`;
   const rows = data.spaces || [];
@@ -460,11 +479,9 @@ export async function spaceCard(force = false) {
       const btn = node('button', '用这个空间付费', 'secondary small');
       btn.type = 'button';
       btn.addEventListener('click', guarded(async () => {
-        const scope2 = { ...state.selection.selected };
-        btn.disabled = true;
         try {
-          const r = await api('space-pool', scoped({ node: row.node_id, mode: 'space', confirm: true }, scope2), scope2.target);
-          if (!sameAccount(scope2)) return;
+          const r = await api('space-pool', scoped({ node: row.node_id, mode: 'space', confirm: true }, scope), scope.target);
+          if (!sameAccount(scope)) return;
           const after = r.credit;
           notice(`之后的请求从「${row.name || row.node_id}」扣费${after && after.balance != null ? `，余额 ${fmtUnits(Number(after.balance))}` : ''}。`,
             !after || !after.space_funded);
@@ -472,8 +489,6 @@ export async function spaceCard(force = false) {
           await spaceCard(true);
         } catch (err) {
           notice(`切换失败：${err.message}`, true);
-        } finally {
-          btn.disabled = false;
         }
       }));
       primaryAction = btn;
@@ -481,23 +496,19 @@ export async function spaceCard(force = false) {
       const backBtn = node('button', '改回个人额度付费', 'quiet small');
       backBtn.type = 'button';
       backBtn.addEventListener('click', guarded(async () => {
-        const scope2 = { ...state.selection.selected };
-        backBtn.disabled = true;
         try {
-          await api('space-pool', scoped({ node: row.node_id, mode: 'personal', confirm: true }, scope2), scope2.target);
-          if (!sameAccount(scope2)) return;
+          await api('space-pool', scoped({ node: row.node_id, mode: 'personal', confirm: true }, scope), scope.target);
+          if (!sameAccount(scope)) return;
           notice('之后的请求改回从个人额度扣费。');
           state.spaces.at = 0;
           await spaceCard(true);
         } catch (err) {
           notice(`切回失败：${err.message}`, true);
-        } finally {
-          backBtn.disabled = false;
         }
       }));
       primaryAction = backBtn;
     }
-    card.append(spaceManage(row, primaryAction));
+    card.append(spaceManage(row, primaryAction, scope));
     return card;
   }));
 }
@@ -666,7 +677,7 @@ export async function overview() {
   const fb = runtime.last_fallback;
   if ($('fallback-note')) {
     $('fallback-note').hidden = !fb;
-    if (fb) $('fallback-note').textContent = `最近一次模型替换：请求 ${fb.requested}，实际由 ${fb.served} 回复 · ${relative(Date.parse(fb.at))}`;
+    if (fb) $('fallback-note').textContent = `最近一次模型替换：请求 ${fb.requested}，实际由 ${fb.served} 回复${fb.at ? ' · ' + relative(Date.parse(fb.at)) : ''}`;
   }
   const se = runtime.last_stream_error;
   if ($('stream-error')) {
@@ -705,7 +716,7 @@ export function initOverview() {
   $('pick-all')?.addEventListener('change', () => {
     const rows = visibleAccounts();
     if ($('pick-all').checked) for (const r of rows) state.fleet.picked.add(identity(r));
-    else state.fleet.picked.clear();
+    else for (const r of rows) state.fleet.picked.delete(identity(r));
     for (const [id, wrap] of state.fleet.nodes) if (wrap.tick) wrap.tick.checked = state.fleet.picked.has(id);
     renderPicked();
   });
@@ -717,6 +728,7 @@ export function initOverview() {
   $('bulk-check')?.addEventListener('click', guarded(() => runBatch(pickedRows())));
   $('bulk-pause')?.addEventListener('click', guarded(async () => {
     const rows = pickedRows();
+    if (!rows.length) throw Error('没有选中账号');
     if (!await ask({
       title: `暂停这 ${rows.length} 个账号的调度？`,
       message: 'sub2api 会立即停止给它们派请求，直到恢复。',

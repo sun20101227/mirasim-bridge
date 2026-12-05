@@ -106,19 +106,23 @@ export async function deployment() {
 }
 
 export async function checkRelease(force = false) {
+  const read = beginRead('release');
   let r;
   try {
-    r = await api('release/check', { force: force === true });
+    r = await api('release/check', { force: force === true }, 'main');
   } catch (err) {
-    if ($('latest-version')) $('latest-version').textContent = '—';
-    if ($('update-pill')) {
-      $('update-pill').hidden = false;
-      $('update-pill').className = 'pill warn';
-      $('update-pill').textContent = '检查失败，不能确认最新版本';
+    if (read.valid()) {
+      if ($('latest-version')) $('latest-version').textContent = '—';
+      if ($('update-pill')) {
+        $('update-pill').hidden = false;
+        $('update-pill').className = 'pill warn';
+        $('update-pill').textContent = '检查失败，不能确认最新版本';
+      }
+      if ($('release-source')) $('release-source').textContent = '检查失败，未沿用之前的结果。请确认服务器能访问发布源。';
     }
-    if ($('release-source')) $('release-source').textContent = '检查失败，未沿用之前的结果。请确认服务器能访问发布源。';
     throw err;
   }
+  if (!read.valid()) return;
   if ($('latest-version')) $('latest-version').textContent = r.latest;
   state.polling.releaseCheckedAt = Date.now();
   const pinned = r.source?.kind === 'github_pinned';
@@ -183,7 +187,7 @@ export function initRelease() {
       message: '将当前固定版本地址改为同一个 GitHub 仓库的最新正式发布。不会立即升级，也不改变账号。',
       confirmLabel: '改回跟随',
     })) return;
-    await api('release/follow-latest', { confirm: true });
+    await api('release/follow-latest', { confirm: true }, 'main');
     await checkRelease(true);
   }));
   for (const action of ['deploy', 'rollback']) {
@@ -196,7 +200,7 @@ export function initRelease() {
         tone: rollback ? 'danger' : 'default',
         ...(rollback ? { requireTyped: '回退' } : {}),
       })) return;
-      const r = await api(action);
+      const r = await api(action, {}, 'main');
       notice(r.accepted ? '任务已接受，以下进度来自服务器实际状态。' : '未接受：任务正在运行或没有可用回退。', !r.accepted);
       await deployment();
     }));

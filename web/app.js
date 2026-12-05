@@ -1,8 +1,8 @@
-import { state, resetState, identity, sameAccount } from './state.js';
+import { state, resetState, identity, sameAccount, invalidateRead } from './state.js';
 export { resetState };
 import {
-  $, node, markRefreshed, bindDirtyTracking, notice, defaultAsk, relative, label, syncAccountSwitcher,
-  clearFieldErrors, rejectField, setEnv, getDoc, getWin, getRoot, getSetTimeout, getClearTimeout,
+  $, node, empty, markRefreshed, bindDirtyTracking, notice, defaultAsk, relative, label, syncAccountSwitcher,
+  clearFieldErrors, rejectField, cardState, hasOpenModal, setEnv, getDoc, getWin, getRoot, getSetTimeout, getClearTimeout,
 } from './dom.js';
 import { api, guarded, groups } from './api.js';
 import { titles, VIEWS, viewFromHash, syncHash, initTheme, initRouter } from './theme.js';
@@ -10,8 +10,8 @@ import { filterAccounts, filterModels, sortModels, diagnosticReport, accountFlag
 import { fleet, overview, runBatch, initOverview } from './overview.js';
 import {
   hideAccess, revealAccess, renderConnection, checkConnection, connectionStatus,
-  renderMembership, keeperCard, renderGptRequest, reauthState, codexCard, profiles,
-  clearImport, providerChanged, finishLogin, queryLogin, initAccounts,
+  renderMembership, keeperCard, renderGptRequest, reauthState, resetReauth, startReauth, queryReauth,
+  codexCard, profiles, clearImport, providerChanged, finishLogin, queryLogin, initAccounts,
 } from './accounts.js';
 import { renderModels, runModelTest, models, initModels } from './models.js';
 import { fillPrice, usagePage, usageCsv, initUsage } from './usage.js';
@@ -53,33 +53,38 @@ export async function refreshVisible({ fast = false, force = false } = {}) {
 export function pollingFast() {
   return (state.selection.view === 'accounts' && (state.keeper.running.has(identity()) || state.connection.busy.has(identity())))
     || (state.selection.view === 'release' && state.polling.deploymentRunning)
-    || Boolean(state.login.session);
+    || Boolean(state.login.session)
+    || Boolean(state.login.reauthSession);
 }
 
 export function schedulePoll(delay) {
   const clear = getClearTimeout();
   const set = getSetTimeout();
   clear(state.polling.timer);
-  if (state.auth.key) {
+  state.polling.timer = null;
+  if (state.auth.key && !getDoc()?.hidden) {
     state.polling.timer = set(pollVisible, delay ?? (pollingFast() ? 2000 : 15000));
   }
 }
 
 export async function pollVisible() {
   const doc = getDoc();
-  if (!state.auth.key) return;
-  if (doc?.hidden || state.polling.polling) { schedulePoll(); return; }
+  if (!state.auth.key || doc?.hidden || state.polling.polling) return;
   state.polling.polling = true;
   try {
-    if (state.login.session && !state.login.finishing && !state.polling.actionsBusy) await queryLogin();
+    if (state.login.session && !state.login.finishing && !state.polling.actionsBusy) await state.hooks.queryLogin?.();
+    if (state.login.reauthSession && !state.polling.actionsBusy) await state.hooks.queryReauth?.();
+    if (!state.auth.key) return;
     const fast = pollingFast() && Date.now() - state.polling.lastRegularPoll < 15000;
     await state.hooks.refreshVisible({ fast });
+    if (!state.auth.key) return;
     if (!fast) state.polling.lastRegularPoll = Date.now();
     state.polling.pollFailures = 0;
     state.polling.lastGoodPoll = Date.now();
     if ($('auto-refresh-state')) $('auto-refresh-state').textContent = '自动更新中';
     if ($('sync-dot')?.dataset) $('sync-dot').dataset.tone = 'ok';
   } catch {
+    if (!state.auth.key) return;
     state.polling.pollFailures++;
     if ($('sync-dot')?.dataset) $('sync-dot').dataset.tone = 'warn';
     if ($('auto-refresh-state')) {
@@ -102,21 +107,31 @@ export async function refresh() {
 }
 
 export function setSelectedAccount(scope) {
+  const prevTarget = state.selection.selected.target;
   const changed = !sameAccount(scope);
   state.selection.selected = { ...scope };
   if ($('target')) $('target').value = identity();
   syncAccountSwitcher();
   hideAccess();
-  if (changed) renderGptRequest(null);
   if (changed) {
+    state.ui.selectionVersion++;
+    renderGptRequest(null);
     state.ui.dirtyForms.clear();
+    state.ui.formVersions.clear();
+    clearFieldErrors();
+    state.models.rows = [];
     state.models.forAccount = '';
     state.keeper.modelsFor = '';
-  }
-  if (changed) {
+    state.spaces = { at: 0, key: '' };
+    invalidateRead('spaces');
+    if ($('spaces')) $('spaces').replaceChildren(empty('正在读取…'));
+    if ($('space-time')) $('space-time').textContent = '尚未查询';
+    state.hooks.resetReauth?.();
     state.usage.forAccount = '';
     state.usage.data = null;
     if ($('usage-content')) $('usage-content').hidden = true;
+    cardState($('usage-content'), '');
+    cardState($('usage-state')?.closest?.('.card'), '');
     if ($('usage-state')) $('usage-state').textContent = '正在读取当前账号的用量…';
     if ($('usage-model')) {
       $('usage-model').replaceChildren(node('option', '全部模型'));
@@ -128,17 +143,22 @@ export function setSelectedAccount(scope) {
     if ($('price-model-options')) $('price-model-options').replaceChildren();
     state.ui.renderCache.delete($('usage-model'));
     state.ui.renderCache.delete($('price-model-options'));
-  }
-  if (changed) {
     state.fleet.bridgeVersion = null;
     if ($('current-version')) $('current-version').textContent = '—';
+    if ($('aside-version')) $('aside-version').textContent = '';
+    if ($('models')) $('models').replaceChildren();
+    if ($('model-summary')) $('model-summary').replaceChildren();
+    cardState($('models')?.closest?.('.card') || $('models'), '');
+    state.ui.renderCache.delete($('models'));
+    state.ui.renderCache.delete($('model-summary'));
+    if ($('family-card')) $('family-card').hidden = true;
+    if (prevTarget !== scope.target) {
+      state.logs = { lines: null, forTarget: '' };
+      if ($('logs')) $('logs').textContent = '正在读取…';
+      cardState($('logs')?.closest?.('.card'), '');
+    }
   }
   renderConnection();
-  if (changed) {
-    if ($('models')) $('models').replaceChildren();
-    state.ui.renderCache.delete($('models'));
-    if ($('family-card')) $('family-card').hidden = true;
-  }
   for (const [id, wrap] of state.fleet.nodes) {
     (wrap.row || wrap).classList.toggle('current', id === identity());
   }
@@ -171,7 +191,7 @@ export async function showView(next, { skipFocus = false } = {}) {
     }
   }
   syncHash(next);
-  if (moved && root && !skipFocus) {
+  if (moved && root && !skipFocus && !hasOpenModal()) {
     const heading = $('page-title');
     if (heading && typeof heading.focus === 'function') {
       heading.setAttribute('tabindex', '-1');
@@ -219,6 +239,8 @@ export function bootApp(env = null, overrides = {}) {
     providerChanged,
     clearImport,
     queryLogin,
+    queryReauth,
+    resetReauth,
     renderModels,
     logs,
     openCommandPalette,
@@ -238,9 +260,15 @@ export function bootApp(env = null, overrides = {}) {
   $('notice-close')?.addEventListener('click', () => { if ($('notice')) $('notice').hidden = true; });
   $('login-form')?.addEventListener('submit', guarded(async () => {
     clearFieldErrors();
-    state.auth.key = ($('key')?.value || '').trim();
-    if (!/^[a-f0-9]{64}$/.test(state.auth.key)) throw rejectField('key', '请输入有效的 64 位管理密钥');
-    if (state.auth.host) await api('targets'); else await api('summary');
+    const candidate = ($('key')?.value || '').trim();
+    if (!/^[a-f0-9]{64}$/.test(candidate)) throw rejectField('key', '请输入有效的 64 位管理密钥');
+    state.auth.key = candidate;
+    try {
+      if (state.auth.host) await api('targets'); else await api('summary');
+    } catch (err) {
+      state.auth.key = '';
+      throw err;
+    }
     if ($('key')) $('key').value = '';
     if ($('login-box')) $('login-box').hidden = true;
     if ($('workspace')) $('workspace').hidden = false;
@@ -252,6 +280,7 @@ export function bootApp(env = null, overrides = {}) {
     hideAccess();
     state.auth.key = '';
     getClearTimeout()(state.polling.timer);
+    state.polling.timer = null;
     if (win && win.location && typeof win.location.reload === 'function') win.location.reload();
   });
   $('key-toggle')?.addEventListener('click', () => {
@@ -271,8 +300,13 @@ export function bootApp(env = null, overrides = {}) {
   }));
   if (doc && typeof doc.addEventListener === 'function') {
     doc.addEventListener('visibilitychange', () => {
-      if (doc.hidden) hideAccess();
-      else schedulePoll(0);
+      if (doc.hidden) {
+        hideAccess();
+        getClearTimeout()(state.polling.timer);
+        state.polling.timer = null;
+      } else {
+        schedulePoll(0);
+      }
     });
   }
 
@@ -317,12 +351,16 @@ export function bootApp(env = null, overrides = {}) {
     providerChanged,
     clearImport,
     queryLogin,
+    startReauth,
+    queryReauth,
+    reauthState,
     filterAccounts,
     filterModels,
     sortModels,
     diagnosticReport,
     accountFlags,
     refreshVisible: (...args) => state.hooks.refreshVisible(...args),
+    pollVisible,
     openCommandPalette,
   };
 }

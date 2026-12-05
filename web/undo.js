@@ -174,14 +174,23 @@
         }
       }));
     }
-    /* Pause while the pointer is over the toast, so reaching for Undo does
-       not lose it. Both pointer and mouse listeners are idempotent. */
+    /* Pause while the pointer is over the toast or keyboard focus is inside it,
+       so reaching for Undo does not lose it. Both listeners are idempotent. */
     var pause = function () { pauseTimer(record); };
     var resume = function () { resumeTimer(record); };
+    var onFocusOut = function (event) {
+      var next = event && event.relatedTarget;
+      if (next && typeof node.contains === 'function') {
+        try { if (node.contains(next)) return; } catch (e) { /* noop */ }
+      }
+      resumeTimer(record);
+    };
     record.cleanup.push(listen(node, 'pointerenter', pause));
     record.cleanup.push(listen(node, 'pointerleave', resume));
     record.cleanup.push(listen(node, 'mouseenter', pause));
     record.cleanup.push(listen(node, 'mouseleave', resume));
+    record.cleanup.push(listen(node, 'focusin', pause));
+    record.cleanup.push(listen(node, 'focusout', onFocusOut));
 
     appendTo(host, [node]);
     startTimer(record);

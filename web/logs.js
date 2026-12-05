@@ -1,22 +1,27 @@
-import { beginRead } from './state.js';
-import { $, node, notice, getDoc, getURL, getSetTimeout } from './dom.js';
+import { state, beginRead } from './state.js';
+import { $, node, cardState, notice, getDoc, getURL, getSetTimeout } from './dom.js';
 import { api, guarded } from './api.js';
 
-export async function logs() {
-  const doc = getDoc();
-  const read = beginRead('logs');
-  const r = await api('logs', { limit: 400 }, read.scope.target);
-  if (!read.valid()) return;
+const LOG_PLACEHOLDERS = new Set(['正在读取…', '暂无日志', '没有匹配的日志行']);
+
+function levelOf(line) {
+  const m = /\b(ERROR|WARN|INFO|DEBUG)\b/i.exec(line);
+  return m ? m[1].toUpperCase() : '';
+}
+
+function filteredLogLines(rawLines) {
   const filter = ($('log-filter')?.value || '').trim().toLowerCase();
   const level = ($('log-level')?.value || 'all').toLowerCase();
-  const levelOf = (line) => {
-    const m = /\b(ERROR|WARN|INFO|DEBUG)\b/i.exec(line);
-    return m ? m[1].toUpperCase() : '';
-  };
-  let lines = (r.lines || []).filter((l) => !level || level === 'all' || levelOf(l) === level.toUpperCase());
+  let lines = (rawLines || []).filter((l) => !level || level === 'all' || levelOf(l) === level.toUpperCase());
   if (filter) lines = lines.filter((l) => l.toLowerCase().includes(filter));
+  return { lines, filter, level };
+}
+
+export function renderLogs() {
+  const doc = getDoc();
   const pre = $('logs');
-  if (!pre) return;
+  if (!pre || !Array.isArray(state.logs.lines)) return;
+  const { lines, filter, level } = filteredLogLines(state.logs.lines);
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
   const paused = $('log-follow') && !$('log-follow').checked;
   const text = lines.length ? lines.join('\n') : (filter || level !== 'all' ? '没有匹配的日志行' : '暂无日志');
@@ -37,12 +42,36 @@ export async function logs() {
   if (atBottom && !paused) pre.scrollTop = pre.scrollHeight;
 }
 
+export async function logs() {
+  const read = beginRead('logs');
+  let r;
+  try {
+    r = await api('logs', { limit: 400 }, read.scope.target);
+  } catch (err) {
+    if (read.valid()) {
+      cardState($('logs')?.closest?.('.card'), 'error', {
+        message: `日志读取失败：${err.message}`,
+        retry: logs,
+        guardedFn: guarded,
+      });
+    }
+    throw err;
+  }
+  if (!read.valid()) return;
+  cardState($('logs')?.closest?.('.card'), '');
+  state.logs = { lines: Array.isArray(r?.lines) ? r.lines : [], forTarget: read.scope.target };
+  renderLogs();
+}
+
 export function downloadLogs() {
   const doc = getDoc();
   const URLCtor = getURL();
   const set = getSetTimeout();
   const text = $('logs')?.textContent || '';
-  if (!text || text === '正在读取…') { notice('当前没有可下载的日志', true); return; }
+  const hasRealLines = Array.isArray(state.logs.lines)
+    ? filteredLogLines(state.logs.lines).lines.length > 0
+    : Boolean(text && !LOG_PLACEHOLDERS.has(text));
+  if (!text || !hasRealLines || LOG_PLACEHOLDERS.has(text)) { notice('当前没有可下载的日志', true); return; }
   const blob = new Blob([text + '\n'], { type: 'text/plain;charset=utf-8' });
   const url = URLCtor.createObjectURL(blob), link = doc.createElement('a');
   link.href = url;
@@ -54,8 +83,12 @@ export function downloadLogs() {
 }
 
 export function initLogs() {
+  const refilter = () => {
+    if (Array.isArray(state.logs.lines) && state.logs.forTarget === state.selection.selected.target) renderLogs();
+    else logs().catch(() => {});
+  };
   $('load-logs')?.addEventListener('click', guarded(logs));
-  $('log-filter')?.addEventListener('input', () => { logs().catch(() => {}); });
-  $('log-level')?.addEventListener('change', () => { logs().catch(() => {}); });
-  $('download-logs')?.addEventListener('click', downloadLogs);
+  $('log-filter')?.addEventListener('input', refilter);
+  $('log-level')?.addEventListener('change', refilter);
+  $('download-logs')?.addEventListener('click', guarded(downloadLogs));
 }

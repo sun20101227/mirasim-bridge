@@ -5,6 +5,7 @@ export function createState() {
     fleet: { rows: [], loadedAt: null, bridgeVersion: null, picked: new Set(), batchCheck: null, nodes: new Map() },
     models: { rows: [], forAccount: '', updatedAt: 0, testResults: new Map(), nodes: new Map() },
     usage: { data: null, forAccount: '' },
+    logs: { lines: null, forTarget: '' },
     groups: { cache: null, readAt: 0, flight: null },
     spaces: { at: 0, key: '' },
     login: {
@@ -38,11 +39,14 @@ export function createState() {
     },
     ui: {
       dirtyForms: new Map(),
+      formVersions: new Map(),
       readVersions: new Map(),
+      selectionVersion: 0,
       renderCache: new WeakMap(),
       fieldErrors: new Map(),
       suppressHash: false,
       goPrefix: false,
+      goPrefixTimer: null,
     },
     hooks: {},
   };
@@ -60,11 +64,19 @@ export const identity = (scope = state.selection.selected) => `${scope.target}|$
 
 export const sameAccount = (scope) => identity(scope) === identity();
 
-export function beginRead(section, scope = { ...state.selection.selected }) {
+export function invalidateRead(section) {
   const id = (state.ui.readVersions.get(section) || 0) + 1;
   state.ui.readVersions.set(section, id);
+  return id;
+}
+
+export function beginRead(section, scope = { ...state.selection.selected }) {
+  const id = invalidateRead(section);
+  const selectionVersion = state.ui.selectionVersion;
   return {
     scope,
-    valid: () => state.ui.readVersions.get(section) === id && sameAccount(scope),
+    valid: () => state.ui.readVersions.get(section) === id
+      && state.ui.selectionVersion === selectionVersion
+      && sameAccount(scope),
   };
 }

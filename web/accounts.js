@@ -1,8 +1,8 @@
-import { state, identity, sameAccount, beginRead } from './state.js';
+import { state, identity, sameAccount, beginRead, invalidateRead } from './state.js';
 import {
   $, node, pill, empty, renderChanged, notice, ask, undoable, ms, relative, label,
   clearFieldErrors, clearDialogErrors, rejectField,
-  formWritable, familyName, SCHED, getCrypto, getURL, getEventCtor, getSetTimeout, getClearTimeout,
+  formWritable, formVersion, clearFormDirty, familyName, SCHED, getDoc, getCrypto, getURL, getEventCtor, getSetTimeout, getClearTimeout,
 } from './dom.js';
 import { api, scoped, guarded, groups, fillGroups, sub2SyncNote } from './api.js';
 import { pickedRows, runBatch } from './overview.js';
@@ -34,9 +34,26 @@ export const KEEPER_REASONS = {
   state_or_probe_error: '状态存储或预检失败，本轮已停止',
 };
 
+function safeHttpsUrl(raw) {
+  const URLCtor = getURL();
+  let u;
+  try { u = new URLCtor(raw); } catch { throw Error('授权地址无效'); }
+  if (u.protocol !== 'https:') throw Error('授权地址不是 HTTPS');
+  return u.href;
+}
+
+function clearOAuthLink(id) {
+  const link = $(id);
+  if (!link) return;
+  link.hidden = true;
+  if (typeof link.removeAttribute === 'function') link.removeAttribute('href');
+  else link.href = '';
+}
+
 export function hideAccess() {
   const clear = getClearTimeout();
   clear(state.connection.accessHideTimer);
+  invalidateRead('access');
   state.connection.accessFor = '';
   if ($('access-key')) { $('access-key').value = ''; $('access-key').type = 'password'; }
   if ($('access-base')) $('access-base').value = '';
@@ -45,9 +62,11 @@ export function hideAccess() {
 
 export async function revealAccess() {
   const set = getSetTimeout();
-  const id = `${state.selection.selected.target}|${state.selection.selected.account}`;
-  const r = await api('account/access', scoped({ reveal: true }));
-  if (id !== `${state.selection.selected.target}|${state.selection.selected.account}`) throw Error('当前账号已切换，请重新查看密钥');
+  const read = beginRead('access');
+  const id = identity(read.scope);
+  const r = await api('account/access', scoped({ reveal: true }, read.scope), read.scope.target);
+  if (!sameAccount(read.scope)) throw Error('当前账号已切换，请重新查看密钥');
+  if (!read.valid() || getDoc()?.hidden) return null;
   hideAccess();
   state.connection.accessFor = id;
   if ($('access-info')) $('access-info').hidden = false;
@@ -140,7 +159,10 @@ export function renderMembership(m) {
   const [text, tone] = membershipLabel(m), box = $('membership');
   renderChanged(box, [identity(), m, text], () => {
     box.replaceChildren(node('strong', text));
-    if (box.dataset) box.dataset.tone = tone;
+    if (box.dataset) {
+      if (tone) box.dataset.tone = tone;
+      else delete box.dataset.tone;
+    }
     if (m?.expires_at) box.append(node('span', `历史到期字段：${new Date(m.expires_at).toLocaleString()}${m.stale ? '（历史值）' : ''}`));
     else if (m?.available && !m.stale) box.append(node('span', 'Mirasim 已按个人额度 / 空间额度扣费，无固定到期时间属正常情况。'));
     if (m?.observed_at) box.append(node('span', `查询于 ${new Date(m.observed_at).toLocaleString()}`));
@@ -175,11 +197,19 @@ export async function keeperCard() {
   if (!read.valid()) return;
   if (data.running) state.keeper.running.add(id); else state.keeper.running.delete(id);
   const box = $('keeper-status');
-  renderChanged(box, [id, data], () => {
-    box.replaceChildren(node('strong', data.running ? '正在检查，结果将自动更新…' : KEEPER_REASONS[data.reason] || data.reason));
-    box.append(node('span', `近 24 小时已发送 ${data.sent_last_24h || 0} / ${data.max_per_day || 6} 次`));
-    if (box.dataset) box.dataset.tone = ['state_unreadable', 'state_or_probe_error', 'failed'].includes(data.reason) ? 'bad' : data.reason === 'confirmed' ? 'ok' : '';
-  });
+  const drawStatus = (modelLoadFailed = false) => {
+    renderChanged(box, [id, data, modelLoadFailed], () => {
+      box.replaceChildren(node('strong', data.running ? '正在检查，结果将自动更新…' : KEEPER_REASONS[data.reason] || data.reason));
+      box.append(node('span', `近 24 小时已发送 ${data.sent_last_24h || 0} / ${data.max_per_day || 6} 次`));
+      if (modelLoadFailed) box.append(node('span', '模型目录暂不可用，保留当前选择；可稍后刷新。'));
+      if (box.dataset) {
+        const tone = ['state_unreadable', 'state_or_probe_error', 'failed'].includes(data.reason) ? 'bad' : data.reason === 'confirmed' ? 'ok' : '';
+        if (tone) box.dataset.tone = tone;
+        else delete box.dataset.tone;
+      }
+    });
+  };
+  drawStatus(false);
   if ($('check-keeper')) {
     $('check-keeper').disabled = !data.enabled || Boolean(data.running);
     if ($('check-keeper').dataset) $('check-keeper').dataset.policyDisabled = String(!data.enabled);
@@ -187,30 +217,37 @@ export async function keeperCard() {
   if (formWritable('keeper-form', read.scope)) {
     if (state.keeper.modelsFor !== id) {
       let options;
+      let loaded = false;
       try {
         options = await api('models', scoped({}, read.scope), read.scope.target);
+        loaded = true;
       } catch {
         options = data.model ? [{ id: data.model }] : [];
-        if (read.valid() && box) box.append(node('span', '模型目录暂不可用，保留当前选择；可稍后刷新。'));
+        if (read.valid()) drawStatus(true);
       }
-      if (!read.valid() || !formWritable('keeper-form', read.scope)) return;
-      const placeholder = node('option', '请选择模型…');
-      placeholder.value = '';
-      if ($('keeper-model')) {
-        $('keeper-model').replaceChildren(
-          placeholder,
-          ...(Array.isArray(options) ? options : []).filter((m) => m.enabled || m.id === data.model).map((m) => { const o = node('option', m.id); o.value = m.id; return o; })
-        );
+      if (!read.valid()) return;
+      if (formWritable('keeper-form', read.scope)) {
+        const placeholder = node('option', '请选择模型…');
+        placeholder.value = '';
+        if ($('keeper-model')) {
+          $('keeper-model').replaceChildren(
+            placeholder,
+            ...(Array.isArray(options) ? options : []).filter((m) => m.enabled || m.id === data.model).map((m) => { const o = node('option', m.id); o.value = m.id; return o; })
+          );
+        }
+        if (loaded) state.keeper.modelsFor = id;
       }
-      state.keeper.modelsFor = id;
     }
-    if (!read.valid() || !formWritable('keeper-form', read.scope)) return;
-    if ($('keeper-enabled')) $('keeper-enabled').checked = data.enabled;
-    if ($('keeper-cap')) $('keeper-cap').value = data.max_per_day || 6;
-    if ($('keeper-5h')) $('keeper-5h').checked = data.windows?.includes('5h');
-    if ($('keeper-7d')) $('keeper-7d').checked = data.windows?.includes('7d');
-    if ($('keeper-model')) $('keeper-model').value = data.model || '';
+    if (!read.valid()) return;
+    if (formWritable('keeper-form', read.scope)) {
+      if ($('keeper-enabled')) $('keeper-enabled').checked = data.enabled;
+      if ($('keeper-cap')) $('keeper-cap').value = data.max_per_day || 6;
+      if ($('keeper-5h')) $('keeper-5h').checked = data.windows?.includes('5h');
+      if ($('keeper-7d')) $('keeper-7d').checked = data.windows?.includes('7d');
+      if ($('keeper-model')) $('keeper-model').value = data.model || '';
+    }
   }
+  if (!read.valid()) return;
   renderChanged('keeper-history', [id, data.attempts], (histBox) => histBox.replaceChildren(...(data.attempts || []).map((a) => {
     const line = node('div', '', 'event');
     line.append(
@@ -227,7 +264,9 @@ export function renderReauth(reauth) {
   if (!box) return;
   box.replaceChildren();
   if (!reauth) {
+    if (box.dataset) delete box.dataset.tone;
     box.append(node('strong', '尚未检查'), node('span', '打开账号页时会读取一次当前账号的登录状态。'));
+    if ($('reauth-actions')) $('reauth-actions').hidden = true;
     return;
   }
   if (reauth.needs_reauth) {
@@ -243,20 +282,36 @@ export function renderReauth(reauth) {
       node('span', reauth.credential_saved === false ? '但凭证文件缺失，建议重新登录或导入。' : '刷新凭证仍可用；额度不足或限流不属于登录失效。')
     );
   }
-  if ($('reauth-actions')) $('reauth-actions').hidden = !reauth.needs_reauth;
+  if ($('reauth-actions')) $('reauth-actions').hidden = !reauth.needs_reauth && !state.login.reauthSession;
+}
+
+export function resetReauth() {
+  state.login.reauthSession = null;
+  state.login.reauthFor = '';
+  invalidateRead('reauth');
+  invalidateRead('reauth-start');
+  clearOAuthLink('reauth-link');
+  if ($('reauth-code')) {
+    $('reauth-code').value = '';
+    $('reauth-code').type = 'password';
+  }
+  if ($('reauth-box')) $('reauth-box').hidden = true;
+  if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
+  reauthMessage('');
+  renderReauth(null);
 }
 
 export async function reauthState() {
-  const scope = { ...state.selection.selected };
+  const read = beginRead('reauth');
   try {
-    const res = await api('reauth', scoped({}, scope), scope.target);
-    if (!sameAccount(scope)) return null;
-    state.login.reauthFor = identity(scope);
+    const res = await api('reauth', scoped({}, read.scope), read.scope.target);
+    if (!read.valid()) return null;
+    state.login.reauthFor = identity(read.scope);
     renderReauth(res);
     return res;
   } catch (err) {
-    if (sameAccount(scope)) {
-      state.login.reauthFor = identity(scope);
+    if (read.valid()) {
+      state.login.reauthFor = identity(read.scope);
       const box = $('reauth-state');
       if (box) {
         if (box.dataset) box.dataset.tone = 'warn';
@@ -273,43 +328,75 @@ export function reauthMessage(text) {
 }
 
 export async function startReauth() {
-  const scope = { ...state.selection.selected };
+  const read = beginRead('reauth-start');
+  const scope = read.scope;
   const profile = scope.account;
   reauthMessage('正在发起授权…');
   const r = await api('login/start', { profile, provider: 'google', renew: true }, scope.target);
-  if (!sameAccount(scope)) return;
-  state.login.reauthSession = { id: r.id, target: scope.target, profile };
+  if (!read.valid()) return;
+  let safeUrl = '';
+  if (r.url) {
+    try { safeUrl = safeHttpsUrl(r.url); }
+    catch (err) {
+      if (r.id) api('login/cancel', { id: r.id }, scope.target).catch(() => {});
+      throw err;
+    }
+  }
+  state.login.reauthSession = { id: r.id, target: scope.target, profile, provider: r.provider, expires_at: r.expires_at };
   if ($('reauth-box')) $('reauth-box').hidden = false;
   if ($('reauth-actions')) $('reauth-actions').hidden = false;
   if ($('reauth-cancel')) $('reauth-cancel').hidden = false;
   const link = $('reauth-link');
   if (link) {
-    if (r.url) { link.href = r.url; link.hidden = false; }
-    else link.hidden = true;
+    if (safeUrl) { link.href = safeUrl; link.hidden = false; }
+    else clearOAuthLink('reauth-link');
+  }
+  if ($('reauth-code')) {
+    $('reauth-code').value = '';
+    $('reauth-code').type = 'password';
   }
   if ($('reauth-prompt')?.firstChild) {
     $('reauth-prompt').firstChild.textContent = r.provider === 'email' ? '把邮件里的验证码填到这里' : '把授权后跳转的完整地址粘贴到这里';
   }
   reauthMessage('等待授权回调，请在同一次登录里完成。');
+  state.hooks.schedulePoll?.(2000);
 }
 
-export async function finishReauth(r) {
+export async function finishReauth(r, session = state.login.reauthSession) {
+  if (session && state.login.reauthSession !== session) return;
   state.login.reauthSession = null;
+  clearOAuthLink('reauth-link');
+  if ($('reauth-code')) {
+    $('reauth-code').value = '';
+    $('reauth-code').type = 'password';
+  }
   if ($('reauth-box')) $('reauth-box').hidden = true;
   if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
   reauthMessage('');
-  notice(r.saved ? `${label(state.selection.selected)} 已重新登录，新凭证已生效，无需重启。` : '重新登录未完成。');
+  const who = session ? { target: session.target, account: session.profile } : state.selection.selected;
+  notice(r.saved ? `${label(who)} 已重新登录，新凭证已生效，无需重启。` : '重新登录未完成。');
   await state.hooks.refresh?.();
 }
 
 export async function queryReauth() {
-  if (!state.login.reauthSession) return;
   const session = state.login.reauthSession;
+  if (!session) return;
+  if (session.expires_at && Date.parse(session.expires_at) <= Date.now()) {
+    state.login.reauthSession = null;
+    clearOAuthLink('reauth-link');
+    if ($('reauth-code')) $('reauth-code').value = '';
+    if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
+    reauthMessage('本次重新登录已过期，旧凭证未被修改。请重新发起。');
+    return;
+  }
   const r = await api('login/status', { id: session.id }, session.target).catch((e) => ({ stage: 'error', message: e.message }));
   if (state.login.reauthSession !== session) return;
-  if (r.stage === 'saved') return finishReauth(r);
+  if (r.stage === 'saved') return finishReauth(r, session);
   if (r.stage === 'failed') {
     state.login.reauthSession = null;
+    clearOAuthLink('reauth-link');
+    if ($('reauth-code')) $('reauth-code').value = '';
+    if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
     reauthMessage('重新登录未完成，旧凭证未被修改。可重新发起。');
     return;
   }
@@ -343,7 +430,7 @@ export async function codexCard() {
     if (!read.valid() || !formWritable('codex-form', read.scope)) return;
     if ($('codex-enabled')) $('codex-enabled').checked = cx.enabled;
     if ($('codex-name')) $('codex-name').value = cx.custom_name || '';
-    renderChanged('codex-group', [identity(read.scope), state.groups.cache, cx.group_ids], () => {
+    renderChanged('codex-group', [identity(read.scope), state.groups.cache, cx.group_ids, $('codex-group')?.value], () => {
       fillGroups($('codex-group'), ['openai', 'composite'], cx.group_ids?.[0], '选择分组…');
     });
   }
@@ -368,6 +455,7 @@ export async function profiles() {
       const actions = node('div', '', 'row');
       if (p.configured && p.hosted) {
         const b = node('button', '移出托管', 'quiet small');
+        b.type = 'button';
         b.addEventListener('click', guarded(async () => {
           if (!await ask({ title: `把 ${p.profile} 移出托管？`, message: 'sub2 账号会暂停但保留，凭证不删除。', confirmLabel: '移出托管', tone: 'danger' })) return;
           const r = await api('account/unhost', { profile: p.profile }, 'main');
@@ -378,6 +466,7 @@ export async function profiles() {
       } else if (p.configured && !managedContainer) {
         if (hostingSupported) {
           const b = node('button', '托管到当前 bridge', 'secondary small');
+          b.type = 'button';
           b.addEventListener('click', guarded(async () => {
             const r = await api('account/host', { profile: p.profile }, 'main');
             notice(r.registered ? `已托管并注册 sub2 账号 ${r.account_name}${r.reachable ? '' : '（反向连接待确认）'}` : '已托管，sub2 注册将在健康检查中完成');
@@ -387,6 +476,7 @@ export async function profiles() {
         }
         if (state.auth.host) {
           const b = node('button', '独立容器', 'quiet small');
+          b.type = 'button';
           b.addEventListener('click', guarded(async () => {
             if (!await ask({ title: `为 ${p.profile} 启动独立容器？`, message: '只有需要与主 bridge 隔离时才建议这样做。', confirmLabel: '启动容器' })) return;
             await api('attach', { profile: p.profile });
@@ -453,7 +543,7 @@ export function importAccountDraft() {
   if (!accountName) throw rejectField('account-name', '请填写 sub2 账号名');
   const hosted = Boolean($('hosted')?.checked);
   const groupId = Number($('group-select')?.value) || Number($('group-id')?.value);
-  if (!groupId) throw rejectField($('group-manual')?.hidden ? 'group-select' : 'group-id', '请选择分组，或填写分组 ID');
+  if (!Number.isInteger(groupId) || groupId < 1) throw rejectField($('group-manual')?.hidden ? 'group-select' : 'group-id', '请选择分组，或填写正整数分组 ID');
   if ($('profile')) $('profile').value = profile;
   const data = { profile, account_name: accountName, hosted, group_id: groupId };
   if (!hosted) {
@@ -468,6 +558,7 @@ export async function finishLogin(r, session) {
   state.login.finishing = true;
   if ($('code')) $('code').value = '';
   state.login.session = null;
+  clearOAuthLink('oauth-link');
   clearImport();
   if ($('complete-box')) $('complete-box').hidden = true;
   $('account-dialog')?.close?.();
@@ -495,6 +586,7 @@ export async function queryLogin() {
   if (!session || state.login.finishing) return;
   if (session.expires_at && Date.parse(session.expires_at) <= Date.now()) {
     state.login.session = null;
+    clearOAuthLink('oauth-link');
     if ($('code')) $('code').value = '';
     if ($('complete-box')) $('complete-box').hidden = true;
     notice('登录已过期，请重新发送验证码或发起授权', true);
@@ -505,6 +597,7 @@ export async function queryLogin() {
   if (r.stage === 'saved') return state.hooks.finishLogin?.(r, session);
   if (r.stage === 'failed') {
     state.login.session = null;
+    clearOAuthLink('oauth-link');
     if ($('code')) $('code').value = '';
     if ($('complete-box')) $('complete-box').hidden = true;
     notice('登录校验或保存未完成，请重新发起；原账号未修改。', true);
@@ -524,7 +617,6 @@ export function bulkModelKindChanged() {
 }
 
 export function initAccounts() {
-  const URLCtor = getURL();
   const EventCtor = getEventCtor();
   const cryptoObj = getCrypto();
 
@@ -532,6 +624,7 @@ export function initAccounts() {
   $('hide-key')?.addEventListener('click', hideAccess);
   $('copy-key')?.addEventListener('click', guarded(async () => {
     const value = await revealAccess();
+    if (!value) return;
     try { await navigator.clipboard.writeText(value); notice('当前账号的 bridge 密钥已复制。'); }
     catch { notice('浏览器不允许复制，密钥已显示，请手动复制。', true); }
   }));
@@ -559,41 +652,57 @@ export function initAccounts() {
     const session = state.login.reauthSession;
     if (!session) return;
     await api('login/cancel', { id: session.id }, session.target).catch(() => {});
-    state.login.reauthSession = null;
-    if ($('reauth-box')) $('reauth-box').hidden = true;
-    if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
-    reauthMessage('本次重新登录已取消，旧凭证仍在用。');
+    if (state.login.reauthSession === session) {
+      state.login.reauthSession = null;
+      clearOAuthLink('reauth-link');
+      if ($('reauth-code')) {
+        $('reauth-code').value = '';
+        $('reauth-code').type = 'password';
+      }
+      if ($('reauth-box')) $('reauth-box').hidden = true;
+      if ($('reauth-cancel')) $('reauth-cancel').hidden = true;
+      reauthMessage('');
+      notice('本次重新登录已取消，旧凭证仍在用。');
+    }
   }));
   $('reauth-form')?.addEventListener('submit', guarded(async (e) => {
     e.preventDefault();
+    clearFieldErrors();
     const session = state.login.reauthSession;
-    if (!session) throw Error('请先点击“重新登录当前账号”');
+    if (!session) throw Error('请先点击“重新登录”');
     const value = ($('reauth-code')?.value || '').trim();
-    if (!value) throw Error('请粘贴授权回调地址或输入验证码');
+    if (!value) throw rejectField('reauth-code', '请粘贴授权回调地址或输入验证码');
+    if ($('reauth-code')) $('reauth-code').value = '';
     reauthMessage('正在提交并校验新凭证…');
     let r;
-    try { r = await api('login/complete', { id: session.id, callback: value }, session.target); }
+    try { r = await api('login/complete', { id: session.id, [session.provider === 'email' ? 'code' : 'callback']: value }, session.target); }
     catch (err) {
       const status = await api('login/status', { id: session.id }, session.target).catch(() => null);
-      if (status?.stage === 'saved') return finishReauth(status);
+      if (status?.stage === 'saved') return finishReauth(status, session);
+      if (status?.stage === 'validating') {
+        reauthMessage('回调已收到，后台仍在校验；请稍后查询进度。');
+        return;
+      }
       reauthMessage(`未完成：${err.message}`);
       throw err;
     }
-    if ($('reauth-code')) $('reauth-code').value = '';
-    await finishReauth(r);
+    await finishReauth(r, session);
   }));
 
   $('keeper-form')?.addEventListener('submit', guarded(async () => {
     clearFieldErrors();
     const scope = { ...state.selection.selected };
+    const rev = formVersion('keeper-form');
     const enabled = Boolean($('keeper-enabled')?.checked);
     const windows = ['5h', '7d'].filter((w) => $('keeper-' + w)?.checked);
     if (!windows.length) throw Error('至少选择一个窗口');
     const model = $('keeper-model')?.value;
     if (enabled && !model) throw rejectField('keeper-model', '请选择短请求模型');
-    await api('window-keeper', scoped({ enabled, model, windows, max_per_day: Number($('keeper-cap')?.value) }, scope), scope.target);
+    const cap = Number($('keeper-cap')?.value);
+    if (!Number.isInteger(cap) || cap < 1 || cap > 8) throw rejectField('keeper-cap', '24 小时发送上限需为 1–8 的整数');
+    await api('window-keeper', scoped({ enabled, model, windows, max_per_day: cap }, scope), scope.target);
     if (!sameAccount(scope)) return;
-    state.ui.dirtyForms.delete('keeper-form');
+    clearFormDirty('keeper-form', rev);
     notice(enabled ? '自动窗口已启用。后台将按需发送 hi，会消耗上游额度。' : '自动窗口已关闭，原发送记录保留。');
     await keeperCard();
   }));
@@ -610,20 +719,28 @@ export function initAccounts() {
   }));
 
   $('settings-form')?.addEventListener('submit', guarded(async () => {
+    clearFieldErrors();
     const scope = { ...state.selection.selected };
+    const rev = formVersion('settings-form');
+    const maxConcurrency = Number($('max-concurrency')?.value);
+    const kimiConcurrency = Number($('kimi-concurrency')?.value);
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 16) throw rejectField('max-concurrency', '总并发上限需为 1–16 的整数');
+    if (!Number.isInteger(kimiConcurrency) || kimiConcurrency < 1 || kimiConcurrency > 16) throw rejectField('kimi-concurrency', 'Kimi 并发上限需为 1–16 的整数');
     const data = scoped({
-      max_concurrency: Number($('max-concurrency')?.value),
-      kimi_max_concurrency: Number($('kimi-concurrency')?.value),
+      max_concurrency: maxConcurrency,
+      kimi_max_concurrency: kimiConcurrency,
       model_fallback: $('model-fallback')?.value,
       kimi_default_effort: $('kimi-effort')?.value,
       gpt_default_effort: $('gpt-effort')?.value,
     }, scope);
     if ($('replay-buffer') && !$('replay-buffer').disabled && $('replay-buffer').value !== '') {
-      data.replay_buffer_mb = Number($('replay-buffer').value);
+      const replayMb = Number($('replay-buffer').value);
+      if (!Number.isInteger(replayMb) || replayMb < 1 || replayMb > 1024) throw rejectField('replay-buffer', '请求体上限需为 1–1024 MB 的整数');
+      data.replay_buffer_mb = replayMb;
     }
     const r = await api('settings', data, scope.target);
     if (!sameAccount(scope)) return;
-    state.ui.dirtyForms.delete('settings-form');
+    clearFormDirty('settings-form', rev);
     notice(
       `${label(scope)}：并发 总 ${r.max_concurrency} · Kimi ${r.kimi_max_concurrency} · 请求体上限 ${r.replay_buffer_mb === undefined ? '（旧版 bridge 未支持）' : r.replay_buffer_mb + ' MB'} · Kimi 推理档 ${r.kimi_default_effort === undefined ? '（旧版 bridge 未支持）' : (r.kimi_default_effort || '不干预')}；模型被替换时${r.model_fallback === 'forbid' ? '中断本轮' : '照常回复并记录'}。${sub2SyncNote(r.sub2api_concurrency)}已立即生效。`,
       r.sub2api_concurrency && r.sub2api_concurrency.applied === false
@@ -634,12 +751,13 @@ export function initAccounts() {
   $('codex-form')?.addEventListener('submit', guarded(async () => {
     clearFieldErrors();
     const scope = { ...state.selection.selected };
+    const rev = formVersion('codex-form');
     const enabled = Boolean($('codex-enabled')?.checked);
     const group_id = Number($('codex-group')?.value) || undefined;
     if (enabled && !group_id) throw rejectField('codex-group', '请选择一个 openai 或 composite 平台分组');
     const r = await api('codex', scoped({ enabled, group_id, account_name: ($('codex-name')?.value || '').trim() }, scope), scope.target);
     if (!sameAccount(scope)) return;
-    state.ui.dirtyForms.delete('codex-form');
+    clearFormDirty('codex-form', rev);
     notice(enabled ? (r.registered ? `Codex 账号 ${r.account_name} 已注册，进入调度后即可在 Codex 里使用。` : '已保存，Codex 账号将在健康检查中注册。') : 'Codex 账号已关闭并暂停。');
     await codexCard();
   }));
@@ -651,9 +769,13 @@ export function initAccounts() {
     await state.hooks.refresh?.();
     if (r.paused) {
       undoable(`${label(scope)} 已暂停调度`, async () => {
-        await api('account/resume', scoped({}, scope), scope.target);
-        notice(`${label(scope)} 已恢复调度`);
-        await state.hooks.refresh?.();
+        try {
+          await api('account/resume', scoped({}, scope), scope.target);
+          notice(`${label(scope)} 已恢复调度`);
+          await state.hooks.refresh?.();
+        } catch (err) {
+          notice(`恢复调度失败：${err.message}`, true);
+        }
       }, '恢复调度');
     } else {
       notice(r.managed ? '暂停请求未完全成功，请到 sub2 后台确认' : '该账号未接入 sub2，已标记为保持暂停', !r.paused && r.managed);
@@ -661,7 +783,8 @@ export function initAccounts() {
   }));
 
   $('resume-account')?.addEventListener('click', guarded(async () => {
-    const r = await api('account/resume', scoped());
+    const scope = { ...state.selection.selected };
+    const r = await api('account/resume', scoped({}, scope), scope.target);
     notice(r.note || '已恢复');
     await state.hooks.refresh?.();
   }));
@@ -669,14 +792,15 @@ export function initAccounts() {
   for (const action of ['start', 'stop']) {
     $(`${action}-account`)?.addEventListener('click', guarded(async () => {
       const stopping = action === 'stop';
+      const target = state.selection.selected.target;
       if (!await ask({
-        title: `${stopping ? '停止' : '启动'} ${state.selection.selected.target} 的容器？`,
+        title: `${stopping ? '停止' : '启动'} ${target} 的容器？`,
         message: stopping ? '会排空请求并尝试暂停 sub2 账号。' : '首次启动可能需要等待数轮健康检查。',
         confirmLabel: stopping ? '停止容器' : '启动容器',
         tone: stopping ? 'danger' : 'default',
       })) return;
-      await api(action);
-      notice('操作完成。首次启动可能需要等待数轮健康检查。');
+      await api(action, {}, target);
+      notice(stopping ? '容器已停止。' : '容器已启动。首次启动可能需要等待数轮健康检查。');
       await state.hooks.refresh?.();
     }));
   }
@@ -689,6 +813,7 @@ export function initAccounts() {
     $('bulk-dialog')?.showModal?.();
   });
   $('bulk-close')?.addEventListener('click', () => { clearFieldErrors(); clearDialogErrors(true); $('bulk-dialog')?.close?.(); });
+  $('bulk-dialog')?.addEventListener('cancel', () => { clearFieldErrors(); clearDialogErrors(true); });
 
   $('bulk-model-kind')?.addEventListener('change', bulkModelKindChanged);
   $('bulk-models')?.addEventListener('click', () => {
@@ -712,6 +837,7 @@ export function initAccounts() {
     $('bulk-models-dialog')?.showModal?.();
   });
   $('bulk-models-close')?.addEventListener('click', () => { clearFieldErrors(); clearDialogErrors(true); $('bulk-models-dialog')?.close?.(); });
+  $('bulk-models-dialog')?.addEventListener('cancel', () => { clearFieldErrors(); clearDialogErrors(true); });
 
   $('bulk-models-form')?.addEventListener('submit', guarded(async () => {
     clearFieldErrors();
@@ -722,6 +848,7 @@ export function initAccounts() {
     if (!byFamily && !/^[A-Za-z0-9][\w./:-]{0,180}(?:\[1m\])?$/i.test(id)) throw rejectField('bulk-model-id', '请输入准确的模型 ID');
     const what = byFamily ? `${familyName(family)} 系列` : id;
     const rows = pickedRows();
+    if (!rows.length) throw Error('没有选中账号');
     $('bulk-models-dialog')?.close?.();
     if (!enabled && !await ask({
       title: `在 ${rows.length} 个账号上停用 ${what}？`,
@@ -749,16 +876,27 @@ export function initAccounts() {
   }));
 
   $('bulk-form')?.addEventListener('submit', guarded(async () => {
+    clearFieldErrors();
     const data = {};
-    const num = (id) => ($(id)?.value === '' ? undefined : Number($(id).value));
-    if (num('bulk-max') !== undefined) data.max_concurrency = num('bulk-max');
-    if (num('bulk-kimi') !== undefined) data.kimi_max_concurrency = num('bulk-kimi');
+    const num = (id, labelText) => {
+      const raw = String($(id)?.value ?? '').trim();
+      if (raw === '') return undefined;
+      const v = Number(raw);
+      if (!Number.isInteger(v) || v < 1 || v > 16) throw rejectField(id, `${labelText}需为 1–16 的整数`);
+      return v;
+    };
+    const maxC = num('bulk-max', '总并发上限');
+    const kimiC = num('bulk-kimi', 'Kimi 并发上限');
+    if (maxC !== undefined) data.max_concurrency = maxC;
+    if (kimiC !== undefined) data.kimi_max_concurrency = kimiC;
     for (const [id, k] of [['bulk-kimi-effort', 'kimi_default_effort'], ['bulk-gpt-effort', 'gpt_default_effort'], ['bulk-fallback', 'model_fallback']]) {
       if ($(id)?.value !== 'keep') data[k] = $(id).value;
     }
     if (!Object.keys(data).length) throw Error('没有要修改的项');
+    const rows = pickedRows();
+    if (!rows.length) throw Error('没有选中账号');
     $('bulk-dialog')?.close?.();
-    await runBatch(pickedRows(), {
+    await runBatch(rows, {
       verb: '保存设置',
       run: async (item) => {
         const r = await api('settings', { account: item.account, ...data }, item.target);
@@ -781,8 +919,11 @@ export function initAccounts() {
     providerChanged();
     $('account-dialog')?.showModal?.();
     try { await groups(); } catch { /* 分组读不到时手动输入 */ }
+    if ($('account-dialog') && !$('account-dialog').open) return;
+    const hasManualInput = Boolean(($('group-id')?.value || '').trim());
+    const hasSelectInput = Boolean($('group-select')?.value);
     const first = (state.groups.cache || []).find((g) => ['anthropic', 'composite'].includes(g.platform));
-    fillGroups($('group-select'), ['anthropic', 'composite'], first ? first.id : '', '手动输入 ID…');
+    fillGroups($('group-select'), ['anthropic', 'composite'], hasSelectInput ? $('group-select').value : (hasManualInput ? '' : (first ? first.id : '')), '手动输入 ID…');
     groupChanged();
   }));
   $('group-select')?.addEventListener('change', groupChanged);
@@ -849,20 +990,29 @@ export function initAccounts() {
     const data = { profile, account_name: accountName, provider: $('provider')?.value, email, hosted };
     if (!hosted) { data.port = Number($('port')?.value) || undefined; data.public_base_url = $('base-url')?.value; }
     const groupId = Number($('group-select')?.value) || Number($('group-id')?.value);
-    if (!groupId) throw rejectField($('group-manual')?.hidden ? 'group-select' : 'group-id', '请选择分组，或填写分组 ID');
+    if (!Number.isInteger(groupId) || groupId < 1) throw rejectField($('group-manual')?.hidden ? 'group-select' : 'group-id', '请选择分组，或填写正整数分组 ID');
     data.group_id = groupId;
     clearImport();
     const r = await api('login/start', data, 'main');
+    let safeUrl = '';
+    if (r.url) {
+      try { safeUrl = safeHttpsUrl(r.url); }
+      catch (err) {
+        if (r.id) api('login/cancel', { id: r.id }, 'main').catch(() => {});
+        throw err;
+      }
+    }
     state.login.session = { ...r, profile: data.profile, hosted };
     if ($('complete-box')) $('complete-box').hidden = false;
     if ($('oauth-link')) {
-      $('oauth-link').hidden = !['google', 'github'].includes(data.provider);
-      $('oauth-link').textContent = `打开 ${data.provider === 'github' ? 'GitHub' : 'Google'} 授权页面 ↗`;
-      if (r.url) {
-        const u = new URLCtor(r.url);
-        if (u.protocol !== 'https:') throw Error('授权地址不是 HTTPS');
-        $('oauth-link').href = r.url;
+      const showOAuth = ['google', 'github'].includes(data.provider) && Boolean(safeUrl);
+      if (showOAuth) {
+        $('oauth-link').href = safeUrl;
+        $('oauth-link').hidden = false;
+      } else {
+        clearOAuthLink('oauth-link');
       }
+      $('oauth-link').textContent = `打开 ${data.provider === 'github' ? 'GitHub' : 'Google'} 授权页面 ↗`;
     }
     if ($('login-hint')) {
       $('login-hint').textContent = data.provider === 'email'
@@ -912,6 +1062,7 @@ export function initAccounts() {
     if (r.saved) return state.hooks.finishLogin?.(r, session);
     if (state.login.session === session) {
       state.login.session = null;
+      clearOAuthLink('oauth-link');
       if ($('code')) $('code').value = '';
       if ($('complete-box')) $('complete-box').hidden = true;
       notice('本次登录已取消。重新发送验证码仍需遵守发送间隔。');
@@ -919,10 +1070,13 @@ export function initAccounts() {
   }));
   $('login-status')?.addEventListener('click', guarded(queryLogin));
   $('complete-form')?.addEventListener('submit', guarded(async () => {
+    clearFieldErrors();
     const session = state.login.session;
     if (!session) throw Error('请先发起登录');
+    const rawInput = ($('code')?.value || '').trim();
+    if (!rawInput) throw rejectField('code', session.provider === 'email' ? '请输入邮箱验证码' : '请粘贴完整的授权回调 URL');
     const data = { id: session.id };
-    data[session.provider === 'email' ? 'code' : 'callback'] = ($('code')?.value || '').trim();
+    data[session.provider === 'email' ? 'code' : 'callback'] = rawInput;
     if ($('code')) $('code').value = '';
     if ($('login-message')) $('login-message').textContent = '正在提交并校验账号…';
     let r;

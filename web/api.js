@@ -46,21 +46,26 @@ export function guarded(fn) {
     try {
       await fn(event);
     } catch (e) {
-      notice(e.message, true);
+      const message = (e && typeof e.message === 'string' && e.message) ? e.message : String(e || '操作失败');
+      notice(message, true);
       const dlg = $('account-dialog');
+      const completeVisible = Boolean($('complete-box') && !$('complete-box').hidden);
       const msg = $('login-message');
-      if (dlg && dlg.open && msg) msg.textContent = e.message;
+      if (dlg && dlg.open && completeVisible && msg) msg.textContent = message;
       for (const id of ['account-dialog', 'bulk-dialog', 'bulk-models-dialog']) {
         const d = $(id);
-        if (d && d.open && !(id === 'account-dialog' && $('complete-box') && !$('complete-box').hidden)) {
+        if (d && d.open && !(id === 'account-dialog' && completeVisible)) {
           const hasVisibleFieldErr = Boolean(d.querySelector && d.querySelector('.field-error:not([hidden])'));
-          if (!hasVisibleFieldErr) setDialogError(d, e.message);
+          if (!hasVisibleFieldErr) setDialogError(d, message);
         }
       }
     } finally {
       state.polling.actionsBusy--;
       if (btn) {
-        btn.disabled = btn.id === 'check-keeper' && (state.keeper.running.has(`${state.selection.selected.target}|${state.selection.selected.account}`) || btn.dataset?.policyDisabled === 'true');
+        const keepDisabled = (btn.id === 'check-keeper' && (state.keeper.running.has(`${state.selection.selected.target}|${state.selection.selected.account}`) || btn.dataset?.policyDisabled === 'true'))
+          || (['bulk-pause', 'bulk-resume', 'bulk-check'].includes(btn.id) && !state.fleet.picked.size)
+          || (['start-account', 'stop-account', 'deploy', 'rollback', 'deploy-status', 'check-release', 'follow-latest'].includes(btn.id) && !state.auth.host);
+        btn.disabled = keepDisabled;
         btn.removeAttribute('aria-busy');
       }
     }
@@ -71,9 +76,10 @@ export async function groups() {
   if (state.groups.cache && Date.now() - state.groups.readAt < 60000) return state.groups.cache;
   if (!state.groups.flight) {
     state.groups.flight = api('groups', {}, 'main').then((rows) => {
-      state.groups.cache = rows;
+      const list = Array.isArray(rows) ? rows : [];
+      state.groups.cache = list;
       state.groups.readAt = Date.now();
-      return rows;
+      return list;
     }).finally(() => { state.groups.flight = null; });
   }
   return state.groups.flight;

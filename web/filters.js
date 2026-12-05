@@ -69,7 +69,7 @@ export function filterAccounts(rows, query = '', filter = 'all', order = 'defaul
     return score(b) - score(a) || label(a).localeCompare(label(b));
   });
   if (order === 'expiry') result.sort((a, b) => {
-    const expiry = (r) => (r.error || r.summary.membership?.stale ? Infinity : (Date.parse(r.summary.membership?.expires_at) || Infinity));
+    const expiry = (r) => (r.error || r.summary?.membership?.stale ? Infinity : (Date.parse(r.summary?.membership?.expires_at) || Infinity));
     return expiry(a) - expiry(b) || label(a).localeCompare(label(b));
   });
   if (order === 'issues') result.sort((a, b) => accountFlags(b).length - accountFlags(a).length || label(a).localeCompare(label(b)));

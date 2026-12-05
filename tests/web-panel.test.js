@@ -858,3 +858,404 @@ test('CSS and token gates: CJK mono fallbacks, CSP-safe select chevron without d
   pendingClear();
   assert.deepEqual(log, [['setAttr', 'data-theme-switching', ''], ['rmAttr', 'data-theme-switching']]);
 });
+
+test('failed login never leaves state.auth.key populated or unlocks polling/palette', async () => {
+  const p = await page(() => { throw Error('HTTP 401'); });
+  p.get('key').value = 'not-a-valid-key';
+  await p.get('login-form').events.submit({ preventDefault() {} });
+  assert.equal(p.state.auth.key, '');
+  assert.equal(p.app.openCommandPalette(), null);
+  assert.equal(p.calls.length, 0);
+
+  p.get('key').value = 'a'.repeat(64);
+  await p.get('login-form').events.submit({ preventDefault() {} });
+  assert.equal(p.state.auth.key, '');
+  assert.equal(p.app.openCommandPalette(), null);
+  assert.equal(p.calls.length, 1);
+
+  await p.app.pollVisible();
+  assert.equal(p.calls.length, 1, 'pollVisible must not send requests after failed login');
+});
+
+test('reauth and account login enforce HTTPS URLs, clear href on finish/cancel, and mask/clear #reauth-code', async () => {
+  let startReply = { id: 'reauth-bad', provider: 'google', url: 'javascript:alert(1)' };
+  const p = await page(({ operation }) => {
+    if (operation === 'login/start') return startReply;
+    if (operation === 'login/cancel') return { cancelled: true };
+    if (operation === 'login/complete') throw Error('invalid callback');
+    if (operation === 'login/status') return { stage: 'waiting' };
+    return {};
+  });
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  assert.match(html, /<input[^>]*id="reauth-code"[^>]*type="password"/);
+
+  const linkAttrs = new Map();
+  const reauthLink = p.get('reauth-link');
+  reauthLink.removeAttribute = (k) => { linkAttrs.delete(k); if (k === 'href') delete reauthLink.href; };
+  const oauthLink = p.get('oauth-link');
+  oauthLink.removeAttribute = (k) => { if (k === 'href') delete oauthLink.href; };
+
+  p.get('reauth-box').hidden = true;
+  await assert.rejects(p.app.startReauth(), /HTTPS/);
+  assert.equal(p.state.login.reauthSession, null);
+  assert.equal(p.get('reauth-box').hidden, true);
+  assert.equal(reauthLink.href, undefined);
+
+  // Also ensure account-form rejects non-HTTPS before mutating session or unhiding complete-box
+  p.get('complete-box').hidden = true;
+  p.get('provider').value = 'google';
+  p.get('account-name').value = 'acct';
+  p.get('group-select').value = '15';
+  p.get('hosted').checked = true;
+  await p.get('account-form').events.submit({ preventDefault() {} });
+  assert.equal(p.state.login.session, null);
+  assert.equal(p.get('complete-box').hidden, true);
+  assert.equal(oauthLink.href, undefined);
+
+  // Valid HTTPS reauth sets password input type, clears code even on submit error, and clears href on cancel/switch
+  startReply = { id: 'reauth-ok', provider: 'google', url: 'https://auth.mirasim.ai/oauth/google?state=ok' };
+  await p.app.startReauth();
+  assert.equal(p.get('reauth-box').hidden, false);
+  assert.equal(reauthLink.href, 'https://auth.mirasim.ai/oauth/google?state=ok');
+  assert.equal(p.get('reauth-code').type, 'password');
+
+  p.get('reauth-code').value = 'http://127.0.0.1/callback?access_token=SECRET';
+  await p.get('reauth-form').events.submit({ preventDefault() {} });
+  assert.equal(p.get('reauth-code').value, '', 'reauth-code must be cleared even when login/complete fails');
+
+  await p.get('reauth-cancel').events.click({ preventDefault() {} });
+  assert.equal(p.state.login.reauthSession, null);
+  assert.equal(reauthLink.href, undefined);
+  assert.equal(reauthLink.hidden, true);
+  assert.match(p.get('notice-text').textContent, /已取消/);
+
+  // Account switch also clears an active reauth session, link href, and typed code
+  await p.app.startReauth();
+  p.get('reauth-code').value = 'secret-partial';
+  p.app.setSelectedAccount({ target: 'main', account: 'second' });
+  assert.equal(p.state.login.reauthSession, null);
+  assert.equal(p.get('reauth-code').value, '');
+  assert.equal(p.get('reauth-box').hidden, true);
+  assert.equal(reauthLink.href, undefined);
+});
+
+test('stale reads are invalidated across A->B->A switch, overlapping spaceCard/checkRelease, and hideAccess during revealAccess', async () => {
+  const overviewMod = await import('../web/overview.js');
+  const gates = [];
+  const p = await page(({ operation }) => new Promise((resolve, reject) => {
+    gates.push({ operation, resolve, reject });
+  }));
+
+  // 1. A -> B -> A account switch invalidates in-flight models() read from before switch
+  const oldModels = p.app.models();
+  p.app.setSelectedAccount({ target: 'main', account: 'second' });
+  p.app.setSelectedAccount({ target: 'main', account: 'main' });
+  gates.shift().resolve([{ id: 'stale-model', family: 'claude', enabled: true }]);
+  await oldModels;
+  assert.deepEqual(p.state.models.rows, []);
+
+  // 2. Overlapping spaceCard: newer response wins and late older response cannot overwrite it
+  const slowSpace = overviewMod.spaceCard(true);
+  const fastSpace = overviewMod.spaceCard(true);
+  gates[1].resolve({ spaces: [{ node_id: 'sp_new', name: 'New-Space', kind: 'managed', owner: false, credit: { balance: 100, funded: 100, payer: 'space', space_funded: true } }] });
+  await fastSpace;
+  gates[0].resolve({ spaces: [{ node_id: 'sp_old', name: 'Old-Space', kind: 'managed', owner: false, credit: { balance: 1, funded: 100, payer: 'personal', space_funded: false } }] });
+  await slowSpace;
+  gates.length = 0;
+  assert.equal(p.get('spaces').children.length, 1);
+  assert.match(JSON.stringify(p.get('spaces').children[0]), /New-Space/);
+
+  // 3. Overlapping checkRelease: late failure from older check cannot wipe newer version
+  const slowRel = p.app.checkRelease(false);
+  const fastRel = p.app.checkRelease(true);
+  gates[1].resolve({ latest: '1.2.3', source: { kind: 'github_latest', repository: 'org/repo' } });
+  await fastRel;
+  gates[0].reject(Error('stale timeout'));
+  await assert.rejects(slowRel, /stale timeout/);
+  gates.length = 0;
+  assert.equal(p.get('latest-version').textContent, '1.2.3');
+
+  // 4. hideAccess() during in-flight revealAccess() prevents secret key from appearing
+  const reveal = p.app.revealAccess();
+  p.app.hideAccess();
+  gates.shift().resolve({ account: 'main', base_url: 'http://bridge:8787', api_key: 'secret-late-key' });
+  const key = await reveal;
+  assert.equal(key, null);
+  assert.equal(p.get('access-key').value, '');
+  assert.equal(p.get('access-info').hidden, true);
+});
+
+test('usage cardState surfaces error on visible toolbar card when content is hidden and deletes dataset.state on recovery', async () => {
+  let fail = true;
+  const p = await page(() => (fail ? Promise.reject(Error('usage offline')) : usageFixture()));
+  const toolbarCard = {
+    dataset: {},
+    children: [],
+    querySelector(sel) { return sel === '[data-role="card-state"]' ? this.children.find((c) => c.dataset?.role === 'card-state') || null : null; },
+    prepend(el) { el.remove = () => { const i = this.children.indexOf(el); if (i >= 0) this.children.splice(i, 1); }; this.children.unshift(el); },
+  };
+  p.get('usage-state').closest = (sel) => (sel === '.card' ? toolbarCard : null);
+  const content = p.get('usage-content');
+  content.hidden = true;
+  content.querySelector = (sel) => (sel === '[data-role="card-state"]' ? content.children.find((c) => c.dataset?.role === 'card-state') || null : null);
+  content.prepend = (el) => { el.remove = () => { const i = content.children.indexOf(el); if (i >= 0) content.children.splice(i, 1); }; content.children.unshift(el); };
+
+  await assert.rejects(p.app.usagePage(), /usage offline/);
+  assert.equal(toolbarCard.dataset.state, 'error');
+  assert.equal(toolbarCard.children.length, 1);
+
+  fail = false;
+  await p.app.usagePage();
+  assert.equal('state' in toolbarCard.dataset, false, 'clearing cardState must delete dataset.state');
+  assert.equal(toolbarCard.children.length, 0);
+
+  // Failure with cached snapshot puts stale banner on usage-content, then recovery removes it
+  fail = true;
+  await assert.rejects(p.app.usagePage(), /usage offline/);
+  assert.equal(content.dataset.state, 'stale');
+  assert.equal(content.children.length, 1);
+
+  fail = false;
+  await p.app.usagePage();
+  assert.equal('state' in content.dataset, false);
+  assert.equal(content.children.length, 0);
+});
+
+test('mid-submit form edits stay dirty, invalid pricing is rejected, and keeper retries failed model catalog while rendering history', async () => {
+  let releaseSave;
+  let modelsFail = true;
+  const p = await page(({ operation }) => {
+    if (operation === 'settings') return new Promise((r) => { releaseSave = r; });
+    if (operation === 'window-keeper') {
+      return { enabled: true, model: 'claude-a', windows: ['5h'], max_per_day: 6, reason: 'confirmed', running: false, sent_last_24h: 1, attempts: [{ at: '2026-09-26T00:00:00Z', model: 'claude-a', windows: ['5h'], outcome: 'confirmed' }] };
+    }
+    if (operation === 'models') {
+      if (modelsFail) throw Error('catalog down');
+      return [{ id: 'claude-a', enabled: true }, { id: 'claude-b', enabled: true }];
+    }
+    return {};
+  });
+  p.hooks.overview = async () => {};
+
+  p.get('max-concurrency').value = '4';
+  p.get('kimi-concurrency').value = '2';
+  p.get('settings-form').events.input();
+  const submitPromise = p.get('settings-form').events.submit({ preventDefault() {} });
+  // Edit again while save is in flight
+  p.get('max-concurrency').value = '3';
+  p.get('settings-form').events.input();
+  releaseSave({ max_concurrency: 4, kimi_max_concurrency: 2, model_fallback: 'observe' });
+  await submitPromise;
+  assert.equal(p.state.ui.dirtyForms.get('settings-form'), 'main|main', 'edits during save must stay dirty');
+
+  // Invalid pricing rate is rejected without calling API
+  p.calls.length = 0;
+  p.get('price-model').value = 'claude-a';
+  p.get('price-input').value = '-5';
+  await p.get('pricing-form').events.submit({ preventDefault() {} });
+  assert.equal(p.calls.length, 0);
+  assert.match(p.get('notice-text').textContent, /有效数字/);
+
+  // keeperCard: failed models fetch still renders history and retries models next time
+  await p.app.keeperCard();
+  assert.equal(p.get('keeper-history').children.length, 1);
+  assert.equal(p.state.keeper.modelsFor, '', 'failed models fetch must not lock out future retries');
+
+  modelsFail = false;
+  await p.app.keeperCard();
+  assert.equal(p.state.keeper.modelsFor, 'main|main');
+  assert.equal(p.get('keeper-model').children.length, 3);
+});
+
+test('filtered pick-all checks and unchecks visible accounts without trapping, and logs filter locally without refetching', async () => {
+  const logsMod = await import('../web/logs.js');
+  const overviewMod = await import('../web/overview.js');
+  const p = await page(({ operation }) => {
+    if (operation === 'logs') return { lines: ['2026-09-26 INFO started', '2026-09-26 ERROR boom'] };
+    return {};
+  });
+
+  // Filtered pick-all
+  p.state.fleet.rows = [
+    { target: 'main', account: 'alpha', summary: { account_name: 'Alpha' } },
+    { target: 'main', account: 'beta', summary: { account_name: 'Beta' } },
+  ];
+  p.get('account-search').value = 'alpha';
+  p.get('pick-all').checked = true;
+  p.get('pick-all').events.change();
+  assert.deepEqual([...p.state.fleet.picked], ['main|alpha']);
+  assert.equal(p.get('pick-all').checked, true);
+  assert.equal(p.get('pick-all').indeterminate, false);
+
+  p.get('pick-all').checked = false;
+  p.get('pick-all').events.change();
+  assert.deepEqual([...p.state.fleet.picked], []);
+  assert.equal(p.get('pick-all').checked, false);
+
+  // Keep null-safe sorting/rendering when summary is missing
+  assert.doesNotThrow(() => overviewMod.renderFleet());
+
+  // Logs filter locally without extra API fetches and downloadLogs rejects empty placeholder
+  await logsMod.logs();
+  assert.equal(p.calls.length, 1);
+  p.get('log-level').value = 'error';
+  p.get('log-level').events.change();
+  assert.equal(p.calls.length, 1, 'filtering cached logs must not issue extra network calls');
+  assert.equal(p.get('logs').textContent, '2026-09-26 ERROR boom');
+
+  p.get('log-filter').value = 'no-match-xyz';
+  p.get('log-filter').events.input();
+  assert.equal(p.get('logs').textContent, '没有匹配的日志行');
+  logsMod.downloadLogs();
+  assert.match(p.get('notice-text').textContent, /没有可下载的日志/);
+});
+
+test('command palette respects IME composition, button Enter, focus restore, large account lists, and safe relative() fallback', async () => {
+  const domMod = await import('../web/dom.js');
+  assert.equal(domMod.relative(NaN), '时间未知');
+
+  const p = await page(() => ({}));
+  p.state.auth.key = 'a'.repeat(64);
+  for (let i = 0; i < 65; i++) p.state.fleet.rows.push({ target: 'main', account: `acct-${i}`, summary: {} });
+
+  let focusedBack = false;
+  const triggerBtn = { focus() { focusedBack = true; } };
+  let docKeyHandler = null;
+  let docRemoved = false;
+  const baseDoc = domMod.getDoc();
+  baseDoc.activeElement = triggerBtn;
+  baseDoc.addEventListener = (ev, fn) => { if (ev === 'keydown') docKeyHandler = fn; };
+  baseDoc.removeEventListener = (ev, fn) => { if (ev === 'keydown' && fn === docKeyHandler) docRemoved = true; };
+
+  let ranView = '';
+  p.hooks.showView = async (v) => { ranView = v; };
+  const close = p.app.openCommandPalette();
+
+  // Built-in actions at the tail are still searchable with >60 accounts
+  p.get('palette-input').value = '刷新当前页面';
+  p.get('palette-input').events.input();
+  assert.equal(p.get('palette-list').children.length, 1);
+
+  // IME composing Enter and Enter on close button do not trigger command
+  p.get('palette-input').value = '总览';
+  p.get('palette-input').events.input();
+  docKeyHandler({ key: 'Enter', isComposing: true, target: p.get('palette-input'), preventDefault() {} });
+  docKeyHandler({ key: 'Enter', target: p.get('palette-close'), preventDefault() {} });
+  assert.equal(ranView, '');
+
+  // ArrowDown on 0 matches does not break cursor
+  p.get('palette-input').value = 'definitely-no-match';
+  p.get('palette-input').events.input();
+  docKeyHandler({ key: 'ArrowDown', target: p.get('palette-input'), preventDefault() {} });
+  docKeyHandler({ key: 'Escape', target: p.get('palette-input'), preventDefault() {} });
+  assert.equal(docRemoved, true);
+  assert.equal(focusedBack, true);
+  assert.equal(p.get('palette-dialog').open, false);
+  close();
+});
+
+test('MiraModal trims padded requireTyped and MiraToast pauses auto-dismiss on keyboard focusin/focusout', async () => {
+  const vm = require('node:vm');
+  const makeNode = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      value: '',
+      hidden: false,
+      disabled: false,
+      dataset: {},
+      style: {},
+      children: [],
+      listeners: new Map(),
+      parentNode: null,
+      setAttribute() {},
+      removeAttribute() {},
+      append(...nodes) { for (const n of nodes) { n.parentNode = el; el.children.push(n); } },
+      remove() {
+        if (!el.parentNode) return;
+        const i = el.parentNode.children.indexOf(el);
+        if (i >= 0) el.parentNode.children.splice(i, 1);
+        el.parentNode = null;
+      },
+      contains(target) {
+        if (target === el) return true;
+        return el.children.some((c) => c.contains && c.contains(target));
+      },
+      addEventListener(type, fn) {
+        if (!el.listeners.has(type)) el.listeners.set(type, []);
+        el.listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = el.listeners.get(type);
+        if (!list) return;
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+      emit(type, ev = {}) {
+        for (const fn of (el.listeners.get(type) || []).slice()) fn(ev);
+      },
+      focus() { doc.activeElement = el; },
+    };
+    return el;
+  };
+  const body = makeNode('body');
+  const doc = {
+    body,
+    activeElement: null,
+    listeners: new Map(),
+    createElement: makeNode,
+    addEventListener(type, fn) {
+      if (!doc.listeners.has(type)) doc.listeners.set(type, []);
+      doc.listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = doc.listeners.get(type);
+      if (!list) return;
+      const i = list.indexOf(fn);
+      if (i >= 0) list.splice(i, 1);
+    },
+  };
+  let nextTimerId = 1;
+  const timers = new Map();
+  let fakeNow = 1000;
+  const ctx = {
+    document: doc,
+    window: {},
+    Date: { now: () => fakeNow },
+    setTimeout(fn, ms) { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/modal.js'), 'utf8'), ctx);
+  const modalPromise = ctx.MiraModal.confirm({ title: '删除空间', requireTyped: ' Core ', tone: 'danger' });
+  const dialog = body.children[1];
+  const typedInput = dialog.children[0].children[2].children[0].children[1];
+  const confirmBtn = dialog.children[0].children[3].children[1];
+  assert.equal(confirmBtn.disabled, true);
+  typedInput.value = 'Core';
+  typedInput.emit('input');
+  assert.equal(confirmBtn.disabled, false, 'trimmed input must match padded requireTyped');
+  confirmBtn.emit('click');
+  assert.equal(await modalPromise, true);
+
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/undo.js'), 'utf8'), ctx);
+  ctx.MiraToast.undo({ text: '已暂停', onUndo: () => {}, timeoutMs: 8000 });
+  const stack = body.children.find((c) => c.className === 'toast-stack');
+  const toast = stack.children[0];
+  const undoBtn = toast.children[1];
+  assert.equal(timers.size, 1);
+  fakeNow += 2000;
+  toast.emit('focusin');
+  assert.equal(timers.size, 0, 'focusin must pause toast auto-dismiss timer');
+  // Moving focus between children inside the toast must keep timer paused
+  toast.emit('focusout', { relatedTarget: undoBtn });
+  assert.equal(timers.size, 0);
+  // Leaving the toast resumes timer with remaining duration
+  toast.emit('focusout', { relatedTarget: null });
+  assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].ms, 6000);
+  ctx.MiraToast.dismissAll();
+});

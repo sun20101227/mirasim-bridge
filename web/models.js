@@ -19,6 +19,7 @@ export function renderFamilies() {
     text.append(node('b', familyName(family)), node('span', `已启用 ${on} / ${rows.length}`, 'num'));
     const enable = on < rows.length;
     const button = node('button', enable ? '全部启用' : '全部停用', enable ? 'secondary small' : 'quiet small family-stop');
+    button.type = 'button';
     button.addEventListener('click', guarded(async () => {
       if (!await ask({
         title: `${enable ? '启用' : '停用'} ${familyName(family)} 系列的全部模型？`,
@@ -77,18 +78,24 @@ export function renderModels(scope = { ...state.selection.selected }) {
         const status = testState.pending ? '测试中…' : testState.result?.ok ? '测试通过' : '测试未通过';
         lat.append(node('div', status, 'test-result ' + (testState.pending ? '' : testState.result?.ok ? 'ok-text' : 'warn-text')));
         if (!testState.pending) {
-          lat.append(node('span', testState.error || (testState.result.message + ' · HTTP ' + testState.result.status + ' · ' + ms(testState.result.elapsed_ms)), 'hint num'));
+          const detail = testState.error
+            || (testState.result
+              ? `${testState.result.message} · HTTP ${testState.result.status} · ${ms(testState.result.elapsed_ms)}`
+              : '测试未通过');
+          lat.append(node('span', detail, 'hint num'));
         }
       }
       tr.append(lat, node('td', m.note, 'note'));
       const actions = node('td', '', 'actions');
       const copy = node('button', '复制 ID', 'quiet small');
+      copy.type = 'button';
       copy.addEventListener('click', guarded(async () => {
         try { await navigator.clipboard.writeText(m.id); notice('模型 ID 已复制'); }
         catch { notice(`无法自动复制，模型 ID：${m.id}`, true); }
       }));
       if (m.enabled) {
         const button = node('button', testState?.pending ? '测试中…' : '测试', 'secondary small');
+        button.type = 'button';
         button.disabled = Boolean(testState?.pending);
         button.addEventListener('click', guarded(async () => {
           if (!await ask({ title: '测试 ' + m.id + '？', message: '会发送真实请求并消耗额度。', confirmLabel: '发送测试' })) return;
@@ -98,6 +105,7 @@ export function renderModels(scope = { ...state.selection.selected }) {
       }
       if (!m.blocked && !m.filtered) {
         const toggle = node('button', m.enabled ? '停用' : '启用', m.enabled ? 'quiet small' : 'secondary small');
+        toggle.type = 'button';
         toggle.addEventListener('click', guarded(async () => {
           await api('model', scoped({ id: m.id, enabled: !m.enabled }, scope), scope.target);
           notice('配置已保存并立即生效于桥接器；桥接器不再自动改写 sub2 的模型列表。');

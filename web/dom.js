@@ -143,6 +143,7 @@ export function markRefreshed() {
 }
 
 export function relative(timeMs) {
+  if (typeof timeMs !== 'number' || !Number.isFinite(timeMs)) return '时间未知';
   const diff = timeMs - Date.now();
   const abs = Math.abs(diff);
   const future = diff > 0;
@@ -225,6 +226,10 @@ export function notice(text, error = false) {
   if (textEl) textEl.textContent = text;
   if (box) {
     box.hidden = false;
+    if (box.setAttribute) {
+      box.setAttribute('role', error ? 'alert' : 'status');
+      box.setAttribute('aria-live', error ? 'assertive' : 'polite');
+    }
     if (box.classList && box.classList.toggle) box.classList.toggle('error', error);
   }
   if (!error) {
@@ -337,7 +342,10 @@ export function rejectField(id, message) {
  */
 export function cardState(element, nextState, { message, retry, guardedFn } = {}) {
   if (!element) return;
-  if (element.dataset) element.dataset.state = nextState || '';
+  if (element.dataset) {
+    if (nextState) element.dataset.state = nextState;
+    else delete element.dataset.state;
+  }
   let banner = element.querySelector ? element.querySelector('[data-role="card-state"]') : null;
   if (nextState !== 'error' && nextState !== 'stale') {
     if (banner && banner.remove) banner.remove();
@@ -349,6 +357,7 @@ export function cardState(element, nextState, { message, retry, guardedFn } = {}
     if (element.prepend) element.prepend(banner);
     else if (element.append) element.append(banner);
   }
+  if (banner.setAttribute) banner.setAttribute('role', nextState === 'error' ? 'alert' : 'status');
   banner.replaceChildren();
   banner.append(node('span', message || (nextState === 'error' ? '读取失败' : '数据可能已过期')));
   if (retry) {
@@ -365,12 +374,35 @@ export function formWritable(id, scope = state.selection.selected) {
   return state.ui.dirtyForms.get(id) !== identity(scope) && doc?.activeElement?.form !== $(id);
 }
 
+export function formVersion(id) {
+  return state.ui.formVersions.get(id) || 0;
+}
+
+export function clearFormDirty(id, expectedVersion) {
+  if (expectedVersion === undefined || formVersion(id) === expectedVersion) {
+    state.ui.dirtyForms.delete(id);
+  }
+}
+
+export function hasOpenModal() {
+  const win = getWin();
+  if (win?.MiraModal?.isOpen?.()) return true;
+  for (const id of ['account-dialog', 'bulk-dialog', 'bulk-models-dialog', 'palette-dialog']) {
+    if ($(id)?.open) return true;
+  }
+  const doc = getDoc();
+  return Boolean(doc?.querySelector?.('dialog[open], .dialog[role="dialog"]'));
+}
+
 export function bindDirtyTracking(ids = ['settings-form', 'codex-form', 'keeper-form', 'pricing-form']) {
   for (const id of ids) {
     const el = $(id);
     if (!el) continue;
     for (const event of ['input', 'change']) {
-      el.addEventListener(event, () => state.ui.dirtyForms.set(id, identity()));
+      el.addEventListener(event, () => {
+        state.ui.formVersions.set(id, (state.ui.formVersions.get(id) || 0) + 1);
+        state.ui.dirtyForms.set(id, identity());
+      });
     }
   }
 }

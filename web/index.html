@@ -490,7 +490,7 @@
           <div id="reauth-box" class="reauth-flow" hidden>
             <a id="reauth-link" target="_blank" rel="noopener noreferrer" hidden>打开授权页面 ↗</a>
             <form id="reauth-form" class="settings-list compact-top">
-              <label id="reauth-prompt" for="reauth-code">授权后跳转到的完整地址<input id="reauth-code" autocomplete="one-time-code" required></label>
+              <label id="reauth-prompt" for="reauth-code">授权后跳转到的完整地址<input id="reauth-code" type="password" autocomplete="one-time-code" required></label>
               <div class="row">
                 <button type="submit" class="small">验证并保存</button>
                 <button type="button" id="reauth-status" class="secondary small">查询进度</button>
@@ -1154,7 +1154,7 @@
       <path d="M11 4.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13z" /><path d="M16 16l4 4" />
     </svg>
     <label class="visually-hidden" for="palette-input">命令搜索</label>
-    <input id="palette-input" class="command-input" type="search" placeholder="跳转视图、切换账号或执行操作…" autocomplete="off">
+    <input id="palette-input" class="command-input" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="palette-list" placeholder="跳转视图、切换账号或执行操作…" autocomplete="off">
     <button type="button" id="palette-close" class="quiet small kbd-close" aria-label="关闭命令面板">ESC</button>
   </div>
   <div id="palette-list" class="command-list" role="listbox" aria-label="可用命令"></div>

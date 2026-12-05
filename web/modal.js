@@ -106,9 +106,9 @@
   /* --------------------------------------------------------- build once */
 
   function build() {
-    if (built) return built;
     var d = doc();
     if (!d || typeof d.createElement !== 'function') return null;
+    if (built && built.ownerDoc === d) return built;
 
     var uid = 'mira-modal-' + (++sequence);
     var titleId = uid + '-title';
@@ -161,6 +161,7 @@
     }
 
     built = {
+      ownerDoc: d,
       backdrop: backdrop,
       dialog: dialog,
       title: title,
@@ -253,7 +254,7 @@
     var required = state.opts.requireTyped;
     if (!required) return;
     var typed = built.typedInput.value == null ? '' : String(built.typedInput.value);
-    built.confirm.disabled = typed.trim() !== required;
+    built.confirm.disabled = typed !== required && typed.trim() !== required.trim();
   }
 
   function focusables() {
@@ -322,7 +323,7 @@
         resolve(false);
         return;
       }
-      if (!built) build();
+      if (!built || built.ownerDoc !== d) build();
       if (!built) {
         resolve(false);
         return;
