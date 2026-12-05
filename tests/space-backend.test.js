@@ -21,17 +21,24 @@ class FakeSocket {
     this.queued = this.queued.filter((q) => q.type !== type);
     for (const q of ready) queueMicrotask(() => fn(q.event));
   }
-  removeEventListener() { /* not used by the module */ }
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  listenerCount(type) { return (this.listeners.get(type) || []).length; }
   send(data) { if (this.readyState !== 1) throw Error('not open'); this.sent.push(JSON.parse(data)); }
   close() { this.readyState = 3; }
   // test drivers
   open() { this.readyState = 1; this.#fire('open', {}); }
+  fail() { this.#fire('error', {}); }
   push(frame) { this.#fire('message', { data: JSON.stringify(frame) }); }
   die(code = 1006, reason = '') { this.readyState = 3; this.#fire('close', { code, reason }); }
   #fire(type, event) {
     const listeners = this.listeners.get(type);
     if (!listeners || !listeners.length) { if (type === 'message') this.queued.push({ type, event }); return; }
-    for (const fn of listeners) fn(event);
+    for (const fn of [...listeners]) fn(event);
   }
 }
 
@@ -865,4 +872,318 @@ test('space /v1/models, probeUpstream and panel models handle varied shapes, cac
   const toggled = await panel.call('model', { id: 'claude-opus-5-5[1m]', enabled: false });
   assert.equal(toggled.saved, true);
   assert.equal(bridge.isModelAllowed('claude-opus-5-5[1m]', cfg), false);
+});
+
+// --- hardening regressions -------------------------------------------------
+
+async function awaitUnrefTimer(promise, maxMs = 2000) {
+  const keepAlive = setTimeout(() => {}, maxMs);
+  try { return await promise; }
+  finally { clearTimeout(keepAlive); }
+}
+
+test('SpaceGateway cleans open/post-open listeners, waits for caps on concurrent connect, and tears down on caps timeout or send throw', async () => {
+  await withFakeSocket(async () => {
+    const { gw } = makeGateway();
+    gw.connectTimeoutMs = 40;
+
+    // 1. Socket closing before `open` rejects promptly and removes open/error/close listeners.
+    FakeSocket.last = null;
+    const closedEarly = gw.connect();
+    const s0 = await waitForSocket();
+    s0.die(1006, 'early-eof');
+    await assert.rejects(closedEarly, /网关连接中断/);
+    assert.equal(s0.listenerCount('open'), 0);
+    assert.equal(s0.listenerCount('error'), 0);
+    assert.equal(s0.listenerCount('close'), 0);
+
+    // 2. Concurrent connect() during gatewayHostCaps handshake waits until caps arrive.
+    FakeSocket.last = null;
+    const c1 = gw.connect();
+    const s1 = await waitForSocket();
+    s1.open();
+    await waitForFrame(s1, 'gatewayAuth');
+    assert.equal(s1.listenerCount('open'), 0, 'open-phase listeners are removed once open');
+    assert.equal(gw.connected, false, 'not connected until gatewayHostCaps lands');
+    let secondResolved = false;
+    const c2 = gw.connect().then(() => { secondResolved = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(secondResolved, false, 'concurrent caller must not bypass caps handshake');
+    s1.push({ type: 'gatewayHostCaps', caps: ['ctl'] });
+    await Promise.all([c1, c2]);
+    assert.equal(secondResolved, true);
+    assert.equal(gw.connected, true);
+    s1.die();
+    assert.equal(s1.listenerCount('message'), 0, 'message listener detached on close');
+    assert.equal(s1.listenerCount('close'), 0, 'close listener detached on close');
+    assert.equal(s1.listenerCount('error'), 0, 'error listener detached on close');
+
+    // 3. caps timeout closes ws, nulls socket, and allows clean reconnect.
+    FakeSocket.last = null;
+    const capsTimeout = gw.connect();
+    const s2 = await waitForSocket();
+    s2.open();
+    await waitForFrame(s2, 'gatewayAuth');
+    await awaitUnrefTimer(assert.rejects(capsTimeout, /gatewayHostCaps/));
+    assert.equal(s2.readyState, 3, 'timed-out socket is closed');
+    assert.equal(gw.socket, null);
+    assert.equal(gw.connected, false);
+    assert.equal(s2.listenerCount('message'), 0);
+
+    // 4. Synchronous ws.send throw on gatewayAuth cleans up capsWaiter and socket with no unhandled rejection.
+    FakeSocket.last = null;
+    const sendFail = gw.connect();
+    const s3 = await waitForSocket();
+    s3.send = () => { throw Error('auth send boom'); };
+    s3.open();
+    await assert.rejects(sendFail, /auth send boom/);
+    assert.equal(gw.socket, null);
+    assert.equal(gw.capsWaiter, null);
+    assert.equal(s3.readyState, 3);
+    assert.equal(s3.listenerCount('message'), 0);
+
+    // Clean reconnect still works after all failures.
+    const { socket: s4 } = await connectFake(gw);
+    assert.equal(gw.connected, true);
+    s4.die();
+  });
+});
+
+test('SpaceGateway.close settles pending turns/catalog and stale socket close never clobbers a new connection', async () => {
+  await withFakeSocket(async () => {
+    const { gw } = makeGateway();
+    const { socket: s1 } = await connectFake(gw);
+    const turn = gw.runTurn({ prompt: 'work' });
+    const cat = gw.getCatalog({ timeoutMs: 5000 });
+    await waitForFrame(s1, 'prompt');
+    await waitForFrame(s1, 'getCatalog');
+
+    gw.close();
+    await assert.rejects(turn, /网关连接已关闭/);
+    await assert.rejects(cat, /网关连接已关闭/);
+    assert.equal(gw.turns.size, 0);
+    assert.equal(gw.bySessionKey.size, 0);
+    assert.equal(gw.catalogWaiter, null);
+
+    // Reconnect on a new socket s2, then fire a late close/message on old s1.
+    const { socket: s2 } = await connectFake(gw);
+    const turn2 = gw.runTurn({ prompt: 'fresh' });
+    const prompt2 = await waitForFrame(s2, 'prompt');
+    s2.push({ type: 'accepted', clientRef: prompt2.clientRef, sessionKey: 'claude:new' });
+
+    // Even if a stub ignored removeEventListener, stale socket events must be ignored.
+    s1.die(1006, 'stale-close');
+    assert.equal(gw.connected, true, 'stale close must not tear down new socket');
+    assert.equal(gw.socket, s2);
+
+    s2.push({ type: 'session', sessionKey: 'claude:new', patch: { appendText: 'OK', set: { phase: 'done' } } });
+    const res = await turn2;
+    assert.equal(res.text, 'OK');
+    gw.close();
+  });
+});
+
+test('SpaceGateway runTurn handles abort during connect, send throw cleanup, timeout code, and late accepted stop', async () => {
+  await withFakeSocket(async () => {
+    const { gw } = makeGateway();
+
+    // 1. Abort while connect() is waiting for gatewayHostCaps: rejects immediately and sends no prompt.
+    FakeSocket.last = null;
+    const c1 = new AbortController();
+    const abortedDuringConnect = gw.runTurn({ prompt: 'do not send', signal: c1.signal });
+    const s1 = await waitForSocket();
+    s1.open();
+    await waitForFrame(s1, 'gatewayAuth');
+    c1.abort();
+    await assert.rejects(abortedDuringConnect, (err) => err.aborted === true && err.space === true);
+    s1.push({ type: 'gatewayHostCaps', caps: ['ctl'] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(s1.sent.filter((f) => f.type === 'prompt').length, 0, 'aborted turn must never send prompt');
+
+    // 2. Abort before `accepted` arrives: sends stop once late `accepted` carries sessionKey + taskId.
+    const c2 = new AbortController();
+    const preAccept = gw.runTurn({ prompt: 'cancel early', signal: c2.signal });
+    const p2 = await waitForFrame(s1, 'prompt');
+    c2.abort();
+    await assert.rejects(preAccept, (err) => err.aborted === true);
+    s1.push({ type: 'accepted', clientRef: p2.clientRef, sessionKey: 'claude:early', taskId: 'task-early' });
+    const stopEarly = await waitForFrame(s1, 'stop');
+    assert.equal(stopEarly.sessionKey, 'claude:early');
+    assert.equal(stopEarly.taskId, 'task-early');
+
+    // 3. Turn timeout reports code='timeout' and sends stop for the timed-out task.
+    const timedOut = gw.runTurn({ prompt: 'slow', timeoutMs: 35 });
+    const p3 = await waitForFrame(s1, 'prompt', 2);
+    s1.push({ type: 'accepted', clientRef: p3.clientRef, sessionKey: 'claude:slow', taskId: 'task-slow' });
+    await awaitUnrefTimer(assert.rejects(timedOut, (err) => err.code === 'timeout' && err.space === true));
+    const stopTimeout = s1.sent.filter((f) => f.type === 'stop').at(-1);
+    assert.equal(stopTimeout.sessionKey, 'claude:slow');
+    assert.equal(stopTimeout.taskId, 'task-slow');
+
+    // 4. Synchronous send() throw cleans up turns map & timer without unhandled rejection.
+    const origSend = s1.send.bind(s1);
+    s1.send = () => { throw Error('broken pipe'); };
+    await assert.rejects(gw.runTurn({ prompt: 'fail send' }), (err) => /broken pipe/.test(err.message) && err.space === true);
+    assert.equal(gw.turns.size, 0);
+    s1.send = origSend;
+    gw.close();
+  });
+});
+
+test('SpaceGateway session patches reject phase=failed and standalone set.error, and preserve queued bySessionKey ownership', async () => {
+  await withFakeSocket(async () => {
+    const { gw } = makeGateway();
+    const { socket } = await connectFake(gw);
+
+    // 1. Standalone set.error without phase rejects.
+    const tErr = gw.runTurn({ prompt: 'err' });
+    const pErr = await waitForFrame(socket, 'prompt', 1);
+    socket.push({ type: 'accepted', clientRef: pErr.clientRef, sessionKey: 'claude:err' });
+    socket.push({ type: 'session', sessionKey: 'claude:err', patch: { set: { error: 'API Error: 422 bad model' } } });
+    await assert.rejects(tErr, (err) => err.status === 422 && err.space === true);
+
+    // 2. phase='failed' without set.error rejects instead of resolving as success.
+    const tFail = gw.runTurn({ prompt: 'fail' });
+    const pFail = await waitForFrame(socket, 'prompt', 2);
+    socket.push({ type: 'accepted', clientRef: pFail.clientRef, sessionKey: 'claude:fail' });
+    socket.push({ type: 'session', sessionKey: 'claude:fail', patch: { set: { phase: 'failed' } } });
+    await assert.rejects(tFail, (err) => /回合失败/.test(err.message) && err.space === true);
+
+    // 3. Two turns sharing a sessionKey: settling Turn 1 promotes Turn 2 instead of deleting Turn 2's mapping.
+    const t1 = gw.runTurn({ prompt: 'first', sessionKey: 'claude:shared' });
+    const p1 = await waitForFrame(socket, 'prompt', 3);
+    socket.push({ type: 'accepted', clientRef: p1.clientRef, sessionKey: 'claude:shared', taskId: 't1' });
+    const t2 = gw.runTurn({ prompt: 'second', sessionKey: 'claude:shared' });
+    const p2 = await waitForFrame(socket, 'prompt', 4);
+    socket.push({ type: 'accepted', clientRef: p2.clientRef, sessionKey: 'claude:shared', taskId: 't2', queued: true });
+    // Turn 1 finishes -> Turn 2 is promoted.
+    socket.push({ type: 'session', sessionKey: 'claude:shared', patch: { appendText: 'ONE', set: { phase: 'done' } } });
+    assert.equal((await t1).text, 'ONE');
+    socket.push({ type: 'session', sessionKey: 'claude:shared', patch: { appendText: 'TWO', set: { phase: 'done' } } });
+    assert.equal((await t2).text, 'TWO');
+    assert.equal(gw.bySessionKey.size, 0);
+    gw.close();
+  });
+});
+
+test('space proxy defers SSE 200 until stream opens, isolates reasoning deltas, clears broken reuseSessionKey, records lastTurn, and enforces count_tokens limit', async (t) => {
+  const dir = fsSync.mkdtempSync(pathSync.join(osSync.tmpdir(), 'space-proxy-harden-'));
+  t.after(() => fsSync.rmSync(dir, { recursive: true, force: true }));
+  const cfg = bridge.deepMerge({}, bridge.DEFAULT_CONFIG);
+  Object.assign(cfg, { backend: 'space', bridge_secret: 's', _config_path: pathSync.join(dir, 'config.json') });
+  cfg.space = { ...cfg.space, node_id: 'space-316be', session_reuse: true };
+  cfg.quota.enabled = false; cfg.membership.enabled = false; cfg.keepalive.enabled = false;
+  fsSync.writeFileSync(cfg._config_path, JSON.stringify(cfg));
+  fsSync.writeFileSync(pathSync.join(dir, 'setting.json'), JSON.stringify(createCredential({ access: 'a', refresh: 'r' })));
+
+  const seenSessionKeys = [];
+  let mode = 'pre-error';
+  cfg._spaceGateway = {
+    getCatalog: async () => ['claude-opus-5-5[1m]'],
+    runTurn: async ({ sessionKey, onDelta, onUpdate }) => {
+      seenSessionKeys.push(sessionKey);
+      if (mode === 'pre-error') {
+        throw Object.assign(Error('API Error: 422 model "bogus" is not supported'), { status: 422, space: true });
+      }
+      if (mode === 'reasoning-stream') {
+        onUpdate?.('model', 'claude-opus-5-5[1m]');
+        onDelta?.('secret internal thought', 'reasoning');
+        onDelta?.('visible answer', 'text');
+        return { text: 'visible answer', reasoning: 'secret internal thought', phase: 'done',
+          model: 'claude-opus-5-5[1m]', sessionKey: 'claude:reuse-1', usage: { contextUsedTokens: 50, outputTokens: 3 } };
+      }
+      if (mode === 'mid-timeout') {
+        onUpdate?.('phase', 'streaming');
+        onDelta?.('half', 'text');
+        throw Object.assign(Error('回合超时（60s）'), { code: 'timeout', space: true });
+      }
+      return { text: 'recovered', phase: 'done', model: 'claude-opus-5-5[1m]', sessionKey: 'claude:reuse-2', usage: null };
+    },
+  };
+  const usageRows = [];
+  cfg._usageStore = { record: async (r) => { usageRows.push(r); }, query: async () => ({}), setPrice: async () => ({}) };
+
+  const ctx = bridge.newAccountCtx('main');
+  const server = bridge.createBridgeServer(cfg, ctx, cfg.bridge_secret, 2);
+  const base = `http://127.0.0.1:${await openServer(server)}`;
+  t.after(() => shutServer(server));
+
+  // 1. Pre-stream 422 failure on stream:true must return HTTP 400 JSON, not HTTP 200 SSE.
+  const preErr = await fetch(base + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': 's', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(preErr.status, 400);
+  assert.match(await preErr.text(), /space_upstream_rejected/);
+
+  // 2. Reasoning deltas must not leak into text_delta; successful turn remembers reuseSessionKey & records lastTurn.
+  mode = 'reasoning-stream';
+  const rStream = await fetch(base + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': 's', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'think' }] }),
+  });
+  assert.equal(rStream.status, 200);
+  const sseText = await rStream.text();
+  assert.match(sseText, /event: message_start/);
+  assert.match(sseText, /visible answer/);
+  assert.ok(!sseText.includes('secret internal thought'), 'reasoning delta must not leak into text_delta');
+  assert.equal(ctx.space.reuseSessionKey, 'claude:reuse-1');
+  assert.equal(ctx.space.lastTurn.model, 'claude-opus-5-5[1m]');
+
+  // 3. Mid-stream timeout emits SSE timeout_error AND clears the poisoned reuseSessionKey.
+  mode = 'mid-timeout';
+  const rMid = await fetch(base + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': 's', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', stream: true, messages: [{ role: 'user', content: 'slow' }] }),
+  });
+  assert.equal(rMid.status, 200);
+  const midBody = await rMid.text();
+  assert.match(midBody, /event: error/);
+  assert.match(midBody, /timeout_error/);
+  assert.equal(ctx.space.reuseSessionKey, null, 'failed reused session is cleared so next turn recovers');
+
+  // 4. Next turn starts with a clean sessionKey (null) and records usage_state='unknown' when usage is absent.
+  mode = 'ok-null-usage';
+  const rNext = await fetch(base + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': 's', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'recover' }] }),
+  });
+  assert.equal(rNext.status, 200);
+  assert.deepEqual(seenSessionKeys, [null, null, 'claude:reuse-1', null]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(usageRows.at(-1).usage_state, 'unknown');
+
+  // 5. count_tokens rejects oversized payloads with 413.
+  const status413 = await new Promise((resolve, reject) => {
+    const u = new URL(base + '/v1/messages/count_tokens');
+    const req = http.request({ host: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+      headers: { 'x-api-key': 's', 'content-type': 'application/json', 'content-length': String(9 * 1024 * 1024) } },
+      (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(status413, 413);
+});
+
+test('toPrompt rejects message arrays with no valid role entries, and MessagesStream.close stops open/flush', async () => {
+  assert.throws(() => toPrompt({ messages: [null, {}, { content: 'orphan' }] }), (err) => err.status === 400);
+  const out = [];
+  const s = new MessagesStream('m', (c) => out.push(c));
+  s.coalesceMs = 20;
+  s.delta('buffered');
+  s.close();
+  s.open();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(out.filter((c) => c.includes('text_delta')).length, 0, 'close() cancels pending flush timer');
+  assert.equal(out.filter((c) => c.includes('message_start')).length, 1);
+
+  const out2 = [];
+  const s2 = new MessagesStream('m', (c) => out2.push(c));
+  s2.fail('early');
+  s2.open();
+  assert.equal(out2.filter((c) => c.includes('message_start')).length, 0, 'open() after fail() is a no-op');
 });

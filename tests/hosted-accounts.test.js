@@ -295,3 +295,115 @@ test('panel codex op: read state, reject anthropic groups, persist per account, 
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'profiles/second/config.json'))).sub2api.openai_account.enabled, false);
   assert.deepEqual(registered, ['second'], 'disable does not re-register');
 });
+
+test('AccountHub.remove marks account shuttingDown, refreshQuota/registerHubAccount coalesce, and health tick guards codex/reauth/local_only races', async (t) => {
+  const dir = tmp(t, 'bridge-accounts-harden-');
+  let limitsCalls = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/device/session') return res.end('{"ticket":"t","expiresIn":600}');
+    if (req.url === '/v1/models') return res.end('{"data":[{"id":"claude-opus-5"}]}');
+    if (req.url === '/v1/limits') {
+      limitsCalls++;
+      setTimeout(() => res.end('{"windows":[{"name":"5h","used":10,"budget":100}]}'), 30);
+      return;
+    }
+    if (req.url === '/auth/me') return res.end('{"id":"u1","plan":"plus"}');
+    res.writeHead(404); res.end('{}');
+  });
+  const origin = await listen(server); t.after(() => close(server));
+  const cfg = mainConfig(dir, origin);
+  writeProfile(dir, 'second', { relay: { url: origin, auth_url: origin, setting_json: 'setting.json' } });
+
+  const mainCtx = b.newAccountCtx('main');
+  const hub = new b.AccountHub(cfg, mainCtx);
+  const second = hub.add('second');
+  assert.equal(second.ctx.shuttingDown, false);
+  assert.equal(hub.find('secret-second').key, 'second');
+
+  // 1. Concurrent refreshQuota calls coalesce into one /v1/limits + one s2.updateAccount.
+  const originalS2 = { ...b.s2 };
+  t.after(() => Object.assign(b.s2, originalS2));
+  let updateCalls = 0;
+  let notes = '';
+  b.s2.getAccount = async () => ({ id: 42, name: second.cfg.sub2api.account_name, platform: 'anthropic', type: 'apikey', notes });
+  b.s2.updateAccount = async (_, __, patch) => { updateCalls++; notes = patch.notes; };
+  second.ctx.sm = { accountId: 42, desired: 'on', async onProbe() {}, async pause() { return true; } };
+  await Promise.all([
+    b.refreshQuota(second.cfg, second.ctx, { force: true }),
+    b.refreshQuota(second.cfg, second.ctx, { force: true }),
+  ]);
+  assert.equal(limitsCalls, 1, 'concurrent refreshQuota calls share one in-flight /v1/limits request');
+  assert.equal(updateCalls, 1, 'concurrent refreshQuota calls share one sub2api note write');
+
+  // 2. Removing a hosted account flips its ctx.shuttingDown so in-flight health ticks stop touching sub2api.
+  hub.remove('second');
+  assert.equal(second.ctx.shuttingDown, true);
+  assert.equal(Boolean(mainCtx.shuttingDown), false);
+  let removedProbes = 0;
+  second.ctx.sm = { accountId: 42, desired: 'on', async onProbe() { removedProbes++; } };
+  await b.accountHealthTick(second, { tickCount: 1, withSub2api: true, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(removedProbes, 0, 'removed account must not run onProbe');
+
+  // Re-adding creates a fresh ctx with shuttingDown === false.
+  const readded = hub.add('second');
+  assert.equal(readded.ctx.shuttingDown, false);
+
+  // 3. Disabling Codex mid-health-tick (during async quota/membership refresh) must not invoke stale codex.sm.onProbe.
+  readded.cfg.quota.enabled = true;
+  readded.cfg.quota.sync_notes = false;
+  readded.cfg.membership.enabled = false;
+  const staleCodexProbes = [];
+  const mainProbes = [];
+  readded.ctx.sm = { accountId: 10, desired: 'on', async onProbe(h) { mainProbes.push(h); } };
+  readded.ctx.reachable = true;
+  readded.ctx.codex = { sm: { accountId: 11, desired: 'on', async onProbe(h) { staleCodexProbes.push(h); } }, reachable: true };
+  readded.ctx.nextQuotaAt = 0;
+  const tickPromise = b.accountHealthTick(readded, { tickCount: 1, withSub2api: true, args: { flags: {} }, recheckEvery: 10 });
+  await new Promise((r) => setTimeout(r, 10));
+  // Simulate operator disabling Codex while refreshQuota is awaiting /v1/limits (30ms).
+  readded.ctx.codex = { sm: null, reachable: false };
+  await tickPromise;
+  assert.deepEqual(mainProbes, [true]);
+  assert.deepEqual(staleCodexProbes, [], 'disabled codex state machine must never receive stale onProbe(true)');
+
+  // 4. reauthBlocked takes precedence over recentOk, and recentOk updates lastKnownForwardOk for local_only.
+  readded.cfg.quota.enabled = false;
+  readded.cfg.local_only = { ...readded.cfg.local_only, enabled: true, idle_probe: true, idle_liveness_sec: 1800 };
+  readded.ctx.lastKnownForwardOk = false;
+  readded.ctx.lastUpstreamOkAt = Date.now();
+  await b.accountHealthTick(readded, { tickCount: 2, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(readded.ctx.lastKnownForwardOk, true, 'recentOk restores lastKnownForwardOk for idle_probe');
+
+  const relay = b.getRelay(readded.cfg);
+  relay.reauth = { at: new Date().toISOString(), reason: 'invalid_grant', status: 400 };
+  readded.ctx.lastUpstreamOkAt = Date.now();
+  await b.accountHealthTick(readded, { tickCount: 3, withSub2api: false, args: { flags: {} }, recheckEvery: 10 });
+  assert.equal(readded.ctx.lastHealthy, false, 'reauthBlocked must override recentOk');
+  assert.equal(mainProbes.at(-1), false);
+  relay.reauth = null;
+
+  // 5. Concurrent registerHubAccount coalesces and ignores result if unhosted mid-registration.
+  let findCalls = 0;
+  b.s2.listGroups = async () => [{ id: 8, name: 'mira', platform: 'anthropic' }];
+  b.s2.findAccountByName = async () => {
+    findCalls++;
+    await new Promise((r) => setTimeout(r, 25));
+    return { id: 99, name: readded.cfg.sub2api.account_name, platform: 'anthropic', type: 'apikey', status: 'active' };
+  };
+  b.s2.updateAccount = async () => {};
+  b.s2.setSchedulable = async () => {};
+  readded.ctx.sm = null;
+  const reg1 = b.registerHubAccount(readded, { flags: {} });
+  const reg2 = b.registerHubAccount(readded, { flags: {} });
+  await Promise.all([reg1, reg2]);
+  assert.equal(findCalls, 1, 'concurrent registerHubAccount shares one in-flight registration');
+  assert.equal(readded.ctx.sm?.accountId, 99);
+
+  // Unhosting mid-registration prevents attaching ctx.sm after await.
+  readded.ctx.sm = null;
+  const regDuringUnhost = b.registerHubAccount(readded, { flags: {} });
+  hub.remove('second');
+  await regDuringUnhost;
+  assert.equal(readded.ctx.sm, null, 'unhosted account must not attach ScheduleState after removal');
+});
