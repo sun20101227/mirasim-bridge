@@ -1,6 +1,6 @@
 # mirasim-bridge
 
-把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.11.3**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
+把 Mirasim 的 **Claude、GPT、DeepSeek、Kimi、Gemini、Grok** 模型桥接到固定 HTTP 端口，通过标准上游账号接入原版 sub2api。当前版本 **0.11.4**，支持网页管理、网络升级接口、**多个 Mira 账号托管在同一个 bridge**（sub2api 按密钥区分）、个人/空间双账本额度备注同步、独立容器和 systemd，不需要更换 sub2api 或占用现有插件能力。
 
 **最近变更**见 [CHANGELOG.md](CHANGELOG.md)。从 0.8.x 升到 0.9.x 前请读 [0.9.0 升级说明](docs/UPGRADE-0.9.0.md)——宿主机后台必须一起更新。GPT 接入见 [CODEX.md](docs/CODEX.md)，流式排障见 [STREAM-TROUBLESHOOTING.md](docs/STREAM-TROUBLESHOOTING.md)，用量统计见 [USAGE.md](docs/USAGE.md)，会员与窗口见 [MEMBERSHIP-WINDOWS.md](docs/MEMBERSHIP-WINDOWS.md)，空间额度/后端见 [SPACE-CREDIT.md](docs/SPACE-CREDIT.md) · [SPACE-BACKEND.md](docs/SPACE-BACKEND.md)。已不适用当前版本的旧设计与旧升级说明归档在 [docs/archive/](docs/archive/)。
 

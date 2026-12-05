@@ -1,5 +1,23 @@
 # 变更记录
 
+## 0.11.4 — 2026-12-05
+
+升级说明：沿用原有网页一键升级即可（未新增或重命名 `web/` 前端文件，完全兼容从 `≤ 0.11.0` 直接升级），现有配置与凭证不变。
+
+- **宿主机运维安全与供应链加固**：
+  - 关闭 `scripts/panel-host.py` 中容器到宿主机的符号链接与 `..` 路径穿越读文件向量（启用 `O_NOFOLLOW` 与 64 位十六进制密钥校验），加固 Keep-Alive 连接池防止半读污染并兼容 Python 3.8–3.9 的 `socket.timeout`，修复宿主机模式下的 `login/start { renew: true }`。
+  - 加固 `scripts/deploy-agent.py` 的旧版回退、失败恢复与备份逻辑，以及 `scripts/install-panel.py` 的原子落盘写入；加固 `scripts/verify-package.py` 的路径规范化与敏感文件拦截校验。
+- **Relay 与代理核心加固**：
+  - 收紧 `lib/relay.js` 的 `/v2` 路由白名单正则，串行化 `.refresh-lock` 回收与去重异步 `diskCredential()` 读取。
+  - 修复 `lib/proxy.js` 中 `waitForSlot` / `readBody` 的中止泄漏与托管多账号关机状态处理，并改进 SSE 与透传链路的 Keep-Alive 连接复用。
+- **协议转译、Space 与计量账本修复**：
+  - 移除 `sanitizeMessagesRequest` 热路径上的整包 `JSON.stringify`，修复小数与 `vN` 模型版本匹配以及 `tool_use` / `tool_result` 配对与流式参数聚合。
+  - 加固 `SpaceGateway` 的缓冲上限、关闭与中止生命周期，阻断 `reasoning` 内容泄漏进 `text_delta`。
+  - 修复 `window-keeper.json` 被永久写成 `at: null` 的状态卡死问题、修复 `UsageStore` 的 UTC 午夜跨日偏移与原子 `readDay`，补齐 `sub2api` 分页拉取与原型链键名防护。
+- **管理后台与 Web 控制台安全与交互加固**：
+  - 面板后端修复 UTF-8 `timingSafeEqual` 与缓存驱逐 DoS，移除响应中的 `credential_file` 路径披露，扩展敏感信息脱敏范围并补齐 OAuth CSRF 与常量时间校验。
+  - Web 控制台修复登录失败后的密钥残留、校验重登链接为 HTTPS、对 `#reauth-code` 做输入掩码，修复 `A→B→A` 快速切号竞态，并完善模态窗与键盘无障碍交互（未新增或重命名 `web/` 文件，确保兼容 `≤ 0.11.0` 直接升级）。
+
 ## 0.11.3 — 2026-12-05
 
 升级说明：沿用原有网页一键升级即可（完全兼容从 `≤ 0.11.0` 或 `0.11.2` 直接升级），现有配置与凭证不变。
