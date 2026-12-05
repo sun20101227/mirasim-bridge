@@ -646,6 +646,56 @@ test('shutdown immediately rejects queued slotWaiters without starting new upstr
   assert.equal(seen.length, 1, 'queued request must never reach upstream after shutdown starts');
 });
 
+test('createShutdownHandler works with hosted AccountHub getter-only shuttingDown and rejects hosted slotWaiters', async () => {
+  const { EventEmitter } = require('node:events');
+  const mainCfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  mainCfg.shutdown = { total_timeout_sec: 5, drain_timeout_sec: 1 };
+  const mainCtx = { inflight: 0, slotWaiters: [] };
+  const hostedCfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  const hostedCtx = { inflight: 1, slotWaiters: [] };
+  // Mirror AccountHub.add (lib/accounts.js): getter-only shuttingDown on hosted ctx.
+  Object.defineProperty(hostedCtx, 'shuttingDown', {
+    get: () => Boolean(mainCtx.shuttingDown),
+    enumerable: false,
+  });
+  const events = [];
+  hostedCtx.sm = {
+    async pause() {
+      events.push('hosted-pause');
+      hostedCtx.inflight = 0;
+    },
+  };
+  mainCtx.hub = {
+    all: () => [
+      { key: 'main', cfg: mainCfg, ctx: mainCtx },
+      { key: 'hosted-1', cfg: hostedCfg, ctx: hostedCtx },
+    ],
+  };
+
+  const req = Object.assign(new EventEmitter(), { res: null });
+  const res = Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false });
+  const hostedWaiter = waitForSlot(hostedCtx, 5000, req, res);
+  assert.equal(hostedCtx.slotWaiters.length, 1);
+
+  let exitCode = null;
+  let exitDone;
+  const exited = new Promise((r) => { exitDone = r; });
+  const stop = createShutdownHandler(mainCfg, mainCtx, {
+    server: { close() { events.push('close'); }, closeAllConnections() { events.push('closeAll'); } },
+    registration: async () => {},
+    stopHealth() { events.push('stop-health'); },
+    exit(code) { exitCode = code; exitDone(); },
+  });
+
+  await stop('SIGTERM');
+  await exited;
+  assert.equal(await hostedWaiter, false, 'hosted queued waiter must be rejected on shutdown');
+  assert.equal(hostedCtx.slotWaiters.length, 0);
+  assert.equal(hostedCtx.shuttingDown, true);
+  assert.equal(exitCode, 0);
+  assert.deepEqual(events, ['stop-health', 'close', 'hosted-pause', 'closeAll']);
+});
+
 test('queued waiter re-checks backoffUntil after waking and releases slot cleanly', async (t) => {
   const { cfg, ctx, post, msg, seen } = await setup(t, { slowMs: 150 });
   cfg.forward.max_concurrency = 1;
