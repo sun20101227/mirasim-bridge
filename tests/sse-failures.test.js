@@ -3,7 +3,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const b = require('../mirasim-bridge');
-const { TerminalEvents, parseEventFrame, responseFailure } = require('../lib/sse');
+const { TerminalEvents, parseEventFrame, responseFailure, waitForDrain, pipeEvents } = require('../lib/sse');
+const { streamWithRecovery, respondNativeStream } = require('../lib/proxy-response');
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = (s) => new Promise((r) => { s.close(r); s.closeAllConnections(); });
 const frame = (data) => 'data: ' + JSON.stringify(data) + '\n\n';
@@ -128,4 +129,91 @@ test('TerminalEvents handles multi-frame CRLF chunks and trims buffer on early m
   assert.equal(errParser.failed, true);
   assert.deepEqual(errSeen, ['message_start', 'error']);
   assert.equal(errParser.buffer, 'data: {"type":"never_reached"}\r\n\r\n', 'buffer must be trimmed up to error frame on early return');
+});
+
+test('waitForDrain and pipeEvents abort cleanly on downstream disconnect without leaking listeners or polluting lastStreamError', async () => {
+  const { PassThrough } = require('node:stream');
+
+  // 1. waitForDrain rejects immediately if downstream is already writableEnded.
+  const ended = new PassThrough();
+  ended.end();
+  await assert.rejects(waitForDrain(ended), /client_disconnected/);
+
+  // 2. Downstream closing while pipeEvents is idle waiting for the next upstream chunk destroys upstream immediately.
+  const up = new PassThrough();
+  const down = new PassThrough();
+  down.resume();
+  const piping = pipeEvents(up, down, 'messages', { firstEventTimeoutMs: 5000 });
+  up.write(start);
+  await new Promise((r) => setTimeout(r, 15));
+  down.destroy();
+  await assert.rejects(piping, /client_disconnected/);
+  assert.equal(up.destroyed, true, 'upstream must be destroyed immediately when downstream closes between chunks');
+  assert.equal(down.listenerCount('close'), 0);
+  assert.equal(down.listenerCount('error'), 0);
+
+  // 3. streamWithRecovery does not record a false upstream_stream_interrupted on client_disconnected.
+  const up2 = new PassThrough();
+  up2.headers = {};
+  const res2 = new PassThrough();
+  res2.headersSent = true;
+  let endLateCalled = false;
+  const ctx = { lastStreamError: null };
+  const ac = new AbortController();
+  const st = {
+    res: res2, ctx, upRes: up2, controller: ac, cleanBody: { model: 'claude-test' },
+    countOk() {}, countErr() {},
+  };
+  await streamWithRecovery(st, 'messages', async () => {
+    throw Object.assign(new Error('client_disconnected'), { code: 'client_disconnected' });
+  }, () => { endLateCalled = true; });
+  assert.equal(ctx.lastStreamError, null, 'client disconnect must not pollute lastStreamError');
+  assert.equal(endLateCalled, false, 'endLate must not write to disconnected client');
+  assert.equal(res2.destroyed, true);
+  assert.equal(up2.destroyed, true);
+});
+
+test('completed SSE streams reuse upstream keep-alive connections and respondNativeStream strips Content-Length', async (t) => {
+  let conns = 0;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'private' });
+      res.write(start);
+      setTimeout(() => res.end(frame({ type: 'message_stop' })), 5);
+    });
+  });
+  upstream.on('connection', () => { conns++; });
+  const upPort = await listen(upstream);
+  t.after(() => close(upstream));
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+  t.after(() => agent.destroy());
+
+  const { PassThrough } = require('node:stream');
+  for (let i = 0; i < 3; i++) {
+    const upRes = await new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: upPort, path: '/v1/messages', method: 'POST', agent }, resolve);
+      req.on('error', reject);
+      req.end('{}');
+    });
+    const out = new PassThrough();
+    out.resume();
+    let sentHeaders = null;
+    out.writeHead = (_s, h) => { sentHeaders = h; out.headersSent = true; };
+    const ctx = { counters: { ok: 0, err: 0 } };
+    const st = {
+      req: { method: 'POST' }, res: out, cfg: { forward: { upstream_headers_timeout_ms: 2000 }, constraints: { model_fallback: 'observe' } },
+      ctx, cleanBody: { model: 'claude-test' }, upRes, wirePath: '/v1/messages',
+      controller: new AbortController(),
+      countOk() { ctx.counters.ok++; }, countErr() { ctx.counters.err++; }, observeUsage() {},
+    };
+    await respondNativeStream(st);
+    assert.equal(ctx.counters.ok, 1);
+    assert.equal(sentHeaders['content-length'], undefined);
+    assert.equal(sentHeaders['cache-control'], 'no-cache, no-transform');
+    assert.equal(sentHeaders['x-accel-buffering'], 'no');
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(conns, 1, 'completed SSE streams must reuse upstream keep-alive socket');
 });

@@ -13,7 +13,8 @@ const { RelayClient, relayAgent } = require('../lib/relay');
 const { normalizeResponses } = require('../lib/responses');
 const { SpaceGateway } = require('../lib/space-gateway');
 const { logFailure } = require('../lib/log');
-const { waitForSlot } = require('../lib/proxy');
+const { waitForSlot, releaseSlot, readBody, createShutdownHandler } = require('../lib/proxy');
+const { retrySamplingOn400, pipePassthrough, applyRateBackoff } = require('../lib/proxy-response');
 
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
 const close = (s) => new Promise((r) => { s.close(r); s.closeAllConnections?.(); });
@@ -504,4 +505,236 @@ test('waitForSlot cleans up queued waiter when res closes before slot is granted
   res.emit('close');
   assert.equal(await waiting, false);
   assert.equal(ctx.slotWaiters.length, 0);
+});
+
+test('waitForSlot/releaseSlot: pre-disconnected checks, abort cleanup, FIFO fairness on limit raise, and shutdown rejection', async () => {
+  const { EventEmitter } = require('node:events');
+  const makeReq = (props = {}) => Object.assign(new EventEmitter(), { res: null, ...props });
+  const makeRes = (props = {}) => Object.assign(new EventEmitter(), { writableEnded: false, destroyed: false, ...props });
+
+  // 1. Pre-disconnected req/res never enqueue into slotWaiters.
+  const ctx = { inflight: 1, slotWaiters: [] };
+  assert.equal(await waitForSlot(ctx, 5000, makeReq({ destroyed: true }), makeRes()), false);
+  assert.equal(await waitForSlot(ctx, 5000, makeReq({ aborted: true }), makeRes()), false);
+  assert.equal(await waitForSlot(ctx, 5000, makeReq(), makeRes({ destroyed: true })), false);
+  assert.equal(await waitForSlot(ctx, 5000, makeReq(), makeRes({ writableEnded: true })), false);
+  assert.equal(ctx.slotWaiters.length, 0);
+
+  // 2. req 'aborted' cleans up waiter and removes listeners.
+  const abortReq = makeReq();
+  const abortRes = makeRes();
+  const abortedWait = waitForSlot(ctx, 5000, abortReq, abortRes);
+  assert.equal(ctx.slotWaiters.length, 1);
+  abortReq.emit('aborted');
+  assert.equal(await abortedWait, false);
+  assert.equal(ctx.slotWaiters.length, 0);
+  assert.equal(abortReq.listenerCount('close'), 0);
+  assert.equal(abortRes.listenerCount('close'), 0);
+
+  // 3. Disconnected head waiter (flag flipped before close propagated) is skipped in favor of next healthy waiter.
+  const staleReq = makeReq();
+  const staleRes = makeRes();
+  const liveReq = makeReq();
+  const liveRes = makeRes();
+  const wStale = waitForSlot(ctx, 5000, staleReq, staleRes);
+  const wLive = waitForSlot(ctx, 5000, liveReq, liveRes);
+  staleRes.destroyed = true;
+  const cfg = { forward: { max_concurrency: 1 }, local_only: { enabled: false } };
+  releaseSlot(ctx, cfg);
+  assert.equal(await wStale, false);
+  assert.equal(await wLive, true);
+  assert.equal(ctx.inflight, 1);
+  assert.equal(ctx.slotWaiters.length, 0);
+
+  // 4. Raising max_concurrency live wakes all waiters up to the new limit on releaseSlot.
+  const wA = waitForSlot(ctx, 5000, makeReq(), makeRes());
+  const wB = waitForSlot(ctx, 5000, makeReq(), makeRes());
+  const wC = waitForSlot(ctx, 5000, makeReq(), makeRes());
+  cfg.forward.max_concurrency = 2;
+  releaseSlot(ctx, cfg);
+  assert.equal(await wA, true);
+  assert.equal(await wB, true);
+  assert.equal(ctx.inflight, 2);
+  assert.equal(ctx.slotWaiters.length, 1);
+
+  // 5. Shutdown drains remaining waiters without granting slots.
+  ctx.shuttingDown = true;
+  releaseSlot(ctx, cfg);
+  assert.equal(await wC, false);
+  assert.equal(ctx.inflight, 1);
+  assert.equal(ctx.slotWaiters.length, 0);
+});
+
+test('readBody rejects already-aborted/prematurely-closed req and fails fast on Content-Length > MAX_SAFE_INTEGER + OpenAI 413 shape', async (t) => {
+  const { EventEmitter } = require('node:events');
+  const net = require('node:net');
+
+  // 1. Already-destroyed/aborted req rejects immediately instead of hanging forever.
+  const abortedReq = Object.assign(new EventEmitter(), { headers: {}, aborted: true, destroyed: true, readableEnded: false });
+  await assert.rejects(readBody(abortedReq, 1024), /aborted/);
+  const destroyedReq = Object.assign(new EventEmitter(), { headers: {}, aborted: false, destroyed: true, readableEnded: false });
+  await assert.rejects(readBody(destroyedReq, 1024), /aborted/);
+
+  // 2. Premature 'close' without 'end' rejects cleanly and removes listeners.
+  const closingReq = Object.assign(new EventEmitter(), { headers: {}, aborted: false, destroyed: false, readableEnded: false });
+  const pClose = readBody(closingReq, 1024);
+  closingReq.emit('close');
+  await assert.rejects(pClose, /aborted/);
+  assert.equal(closingReq.listenerCount('data'), 0);
+  assert.equal(closingReq.listenerCount('close'), 0);
+
+  // 3. End-to-end: Content-Length > MAX_SAFE_INTEGER fails fast with 413, and OpenAI routes return OpenAI-shaped 413 JSON.
+  const { cfg, ctx, post } = await setup(t);
+  cfg.forward.replay_buffer_mb = 1;
+  const app = b.createBridgeServer(cfg, ctx, 'secret', 2);
+  const port = await listen(app);
+  t.after(() => close(app));
+
+  const t0 = Date.now();
+  const hugeRaw = await new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write('POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: secret\r\nContent-Type: application/json\r\nContent-Length: 10000000000000000\r\n\r\n');
+    });
+    let out = '';
+    sock.on('data', (c) => { out += c.toString('utf8'); });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+  });
+  assert.match(hugeRaw, /^HTTP\/1\.1 413 /);
+  assert.match(hugeRaw, /\r\nconnection: close\r\n/i);
+  assert.ok(Date.now() - t0 < 500, 'huge Content-Length > MAX_SAFE_INTEGER must fail fast');
+  const bodyJson = JSON.parse(hugeRaw.split('\r\n\r\n')[1]);
+  assert.equal(bodyJson.type, undefined, 'OpenAI route 413 must use OpenAI error envelope');
+  assert.equal(bodyJson.error.code, 'request_too_large');
+  assert.equal(ctx.inflight, 0);
+});
+
+test('shutdown immediately rejects queued slotWaiters without starting new upstream work and tolerates cleanup throws', async (t) => {
+  const { cfg, ctx, post, msg, seen } = await setup(t, { slowMs: 200 });
+  cfg.forward.max_concurrency = 1;
+  cfg.forward.queue_wait_ms = 5000;
+  cfg.shutdown = { total_timeout_sec: 5, drain_timeout_sec: 1 };
+
+  const p1 = post('/v1/messages', msg('slow'));
+  await delay(40);
+  const p2 = post('/v1/messages', msg('queued-during-shutdown'));
+  await delay(40);
+  assert.equal(ctx.inflight, 1);
+  assert.equal((ctx.slotWaiters || []).length, 1);
+
+  let exitCode = null;
+  let exitResolved;
+  const exited = new Promise((r) => { exitResolved = r; });
+  const stop = createShutdownHandler(cfg, ctx, {
+    server: { close() { throw new Error('already closed'); }, closeAllConnections() {} },
+    registration: async () => {},
+    stopHealth() { throw new Error('timer gone'); },
+    exit(code) { exitCode = code; exitResolved(); },
+  });
+  const t0 = Date.now();
+  const stopPromise = stop('SIGTERM');
+  const r2 = await p2;
+  assert.equal(r2.status, 503);
+  assert.match(r2.body, /shutting down/);
+  assert.ok(Date.now() - t0 < 500, 'queued waiter must reject immediately on shutdown rather than waiting for queue_wait_ms');
+  const r1 = await p1;
+  assert.equal(r1.status, 200);
+  await stopPromise;
+  await exited;
+  assert.equal(exitCode, 0);
+  assert.equal(ctx.inflight, 0);
+  assert.equal(seen.length, 1, 'queued request must never reach upstream after shutdown starts');
+});
+
+test('queued waiter re-checks backoffUntil after waking and releases slot cleanly', async (t) => {
+  const { cfg, ctx, post, msg, seen } = await setup(t, { slowMs: 150 });
+  cfg.forward.max_concurrency = 1;
+  cfg.forward.queue_wait_ms = 3000;
+  const p1 = post('/v1/messages', msg('slow'));
+  await delay(30);
+  const p2 = post('/v1/messages', msg('after-backoff'));
+  await delay(30);
+  ctx.backoffUntil = Date.now() + 30_000;
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 503);
+  assert.match(r2.body, /backing off/);
+  assert.equal(seen.length, 1, 'waiter must not hit upstream when backoff activated while queued');
+  assert.equal(ctx.inflight, 0);
+});
+
+test('retrySamplingOn400 catches retry sendUpstream failure cleanly and applyRateBackoff bounds huge Retry-After', async () => {
+  const { Readable } = require('node:stream');
+  const ctx = { counters: { err: 0, sampling_retried: 0 }, backoffUntil: 0 };
+  let writtenStatus = null, writtenBody = '';
+  const res = {
+    headersSent: false, destroyed: false, writableEnded: false,
+    writeHead(s) { writtenStatus = s; this.headersSent = true; },
+    end(b) { writtenBody = String(b || ''); this.writableEnded = true; },
+    destroy() { this.destroyed = true; },
+  };
+  const upRes = Readable.from([Buffer.from('temperature is not supported')]);
+  upRes.statusCode = 400;
+  upRes.headers = { 'content-type': 'text/plain' };
+  const st = {
+    acctTag: '[test]', pathname: '/v1/messages', res, ctx, upRes,
+    cleanBody: { model: 'claude-test', temperature: 0.5 }, hadSampling: true,
+    countErr() { ctx.counters.err++; },
+  };
+  b.targetCache.at = Date.now();
+  b.targetCache.value = { port: 1234 };
+  const handled = await retrySamplingOn400(st, async () => { throw Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }); });
+  assert.equal(handled, true);
+  assert.equal(writtenStatus, 503);
+  assert.match(writtenBody, /upstream error: ECONNRESET/);
+  assert.equal(ctx.counters.err, 1);
+  assert.equal(b.targetCache.value, null, 'retry failure must invalidate target cache');
+
+  // Huge Retry-After digit string must not produce Infinity backoffUntil when max_sec === 0.
+  const cfg = { backoff: { enabled: true, on_429_sec: 10, on_529_sec: 10, max_sec: 0 } };
+  applyRateBackoff({ cfg, ctx, acctTag: '[test]' }, 429, { 'retry-after': '9'.repeat(400) });
+  assert.ok(Number.isFinite(ctx.backoffUntil));
+  assert.ok(ctx.backoffUntil <= Date.now() + 86400 * 1000 + 1000);
+});
+
+test('pipePassthrough destroys upstream on early client disconnect and waits for res finish under backpressure', async () => {
+  const { PassThrough, Writable } = require('node:stream');
+
+  // 1. Early client disconnect unpipes and destroys upstream immediately.
+  const up1 = new PassThrough();
+  up1.statusCode = 200;
+  up1.headers = { 'content-type': 'application/json' };
+  const res1 = new PassThrough();
+  res1.writeHead = () => {};
+  let errs1 = 0, oks1 = 0;
+  const p1 = pipePassthrough({ res: res1, upRes: up1, countOk: () => oks1++, countErr: () => errs1++ });
+  up1.write('{"partial":');
+  res1.destroy();
+  await p1;
+  assert.equal(up1.destroyed, true, 'upstream must be destroyed when downstream disconnects early');
+  assert.equal(errs1, 1);
+  assert.equal(oks1, 0);
+
+  // 2. Waits for res 'finish' (not just upRes 'end') before resolving.
+  const up2 = new PassThrough();
+  up2.statusCode = 200;
+  up2.headers = { 'content-type': 'application/json' };
+  let releaseFinal;
+  let flushed = false;
+  const res2 = new Writable({
+    write(_chunk, _enc, cb) { cb(); },
+    final(cb) { releaseFinal = () => { flushed = true; cb(); }; },
+  });
+  res2.writeHead = () => {};
+  let oks2 = 0;
+  const p2 = pipePassthrough({ res: res2, upRes: up2, countOk: () => oks2++, countErr: () => {} });
+  let resolved = false;
+  p2.then(() => { resolved = true; });
+  up2.end('{"ok":true}');
+  await delay(30);
+  assert.equal(resolved, false, 'pipePassthrough must wait until downstream finishes flushing');
+  releaseFinal();
+  await p2;
+  assert.equal(flushed, true);
+  assert.equal(oks2, 1);
 });
