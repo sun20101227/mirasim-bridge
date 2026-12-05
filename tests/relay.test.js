@@ -6,7 +6,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { RelayClient, canonical, seal, loadCredential, validateEndpoint, readText } = require('../lib/relay');
+const { RelayClient, canonical, seal, loadCredential, validateEndpoint, readText, request, waitForShared, tryReclaimStaleLock, isReauth } = require('../lib/relay');
 const { normalizeResponses, aggregateResponses } = require('../lib/responses');
 const bridge = require('../mirasim-bridge');
 const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', () => r(s.address().port)));
@@ -303,4 +303,439 @@ test('mrs1 export decrypts only account credentials, preserves identity and reje
     assert.ok(path.basename(tmp).startsWith('bridge-export-test-'));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('canonical and seal handle edge cases, prototype keys, mixed-case metadata, and input types', () => {
+  const base = {
+    method: 'post', path: '/v1/messages', timestamp: '1788200000123', nonce: 'AAECAwQFBgcICQoL',
+    device: 'device-fixed', version: '0.0.260', credential: 'ticket-fixed',
+    body: Buffer.from('{}'),
+  };
+  // Fast path (sorted lowercase) and slow path (unsorted / mixed-case / duplicates / empty values) must agree byte-for-byte.
+  const sorted = canonical({
+    ...base,
+    metadata: { 'x-mirasim-account': 'acc-1', 'x-mirasim-agent': 'claude', 'x-mirasim-session': 's-1' },
+  });
+  const unsorted = canonical({
+    ...base,
+    metadata: { 'X-Mirasim-Session': 'old', 'x-mirasim-session': 's-1', 'X-Mirasim-Agent': 'claude', 'x-mirasim-account': 'acc-1', 'x-empty': '' },
+  });
+  assert.deepEqual(unsorted, sorted);
+
+  // __proto__ own property must not be silently dropped on either path.
+  const protoFast = JSON.parse('{"__proto__":"v1","z":"v2"}');
+  const protoSlow = JSON.parse('{"Z":"v2","__proto__":"v1"}');
+  assert.deepEqual(canonical({ ...base, metadata: protoFast }), canonical({ ...base, metadata: protoSlow }));
+  assert.notEqual(canonical({ ...base, metadata: protoFast }).toString().split('\n')[8], '');
+
+  // Non-string method throws Invalid signature field instead of TypeError.
+  assert.throws(() => canonical({ ...base, method: null }), /Invalid signature field/);
+  assert.throws(() => canonical({ ...base, method: 123 }), /Invalid signature field/);
+
+  // seal rejects string keys/nonces of matching UTF-16 length and accepts Uint8Array.
+  const pub = Buffer.from('NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=', 'base64');
+  const eph = Buffer.alloc(32, 7);
+  const nonce = Buffer.alloc(12, 9);
+  const aad = Buffer.from('mrs-seal-v1\nPOST\n/v1/messages');
+  assert.throws(() => seal('a'.repeat(32), eph, nonce, Buffer.from('{}'), aad), /Invalid relay seal key\/nonce/);
+  assert.throws(() => seal(pub, 'b'.repeat(32), nonce, Buffer.from('{}'), aad), /Invalid relay seal key\/nonce/);
+  assert.throws(() => seal(pub, eph, 'c'.repeat(12), Buffer.from('{}'), aad), /Invalid relay seal key\/nonce/);
+  assert.deepEqual(
+    seal(new Uint8Array(pub), new Uint8Array(eph), new Uint8Array(nonce), Buffer.from('{}'), aad),
+    seal(pub, eph, nonce, Buffer.from('{}'), aad),
+  );
+});
+
+test('/v2 route allowlist blocks traversal/method bypasses, strips proxy-authorization, honors signal and guards stale 401', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-v2-sec-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  const file = path.join(tmp, 'setting.json');
+  const writeCred = (token, expOffsetSec = 3600) => fs.writeFileSync(file, JSON.stringify({
+    type: 'mirasim', access_token: token, refresh_token: 'ref-' + token, device_private_key: key,
+    expired: new Date(Date.now() + expOffsetSec * 1000).toISOString(),
+  }), { mode: 0o600 });
+  writeCred('access-v1');
+
+  const seen = [];
+  let holdV2 = null;
+  let holdRefresh = null;
+  let v2Arrived = null;
+  let refreshArrived = null;
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      seen.push({ method: req.method, url: req.url, headers: { ...req.headers } });
+      if (req.url === '/auth/refresh') {
+        if (refreshArrived) refreshArrived();
+        holdRefresh = () => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'access-refreshed', refresh_token: 'ref-new', expires_in: 3600 }));
+        };
+        return;
+      }
+      if (req.url === '/v2/machines/space-316be/credit' && v2Arrived) {
+        v2Arrived();
+        holdV2 = () => { res.writeHead(401); res.end('stale'); };
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  const origin = `http://127.0.0.1:${await listen(srv)}`;
+  t.after(() => close(srv));
+  const client = new RelayClient({ url: origin, auth_url: origin, setting_json: file, client_version: '0.0.354' });
+
+  // Blocked traversal, prefix-escape, method-mismatch, and control-char paths never reach network.
+  const blocked = [
+    ['GET', '/v2/machines/../../etc/passwd'],
+    ['GET', '/v2/machines/a%2F..%2Fb/credit'],
+    ['GET', '/v2/machines-evil'],
+    ['GET', '/v2/gateway/session'],
+    ['PUT', '/v2/machines/../credit/transfers/mode'],
+    ['PUT', '/v2/machines/space-316be/mode'],
+    ['PUT', '/v2/machines/space-316be/prefer'],
+    ['GET', '/v2/machines\r\nX-Injected: 1'],
+    ['GET', '/v2/machines#fragment'],
+    ['GET', '/v2/machines bad'],
+  ];
+  for (const [method, p] of blocked) {
+    await assert.rejects(client.request({ path: p, method }), /Unsupported direct relay route/, `${method} ${p}`);
+  }
+  assert.equal(seen.length, 0, 'blocked /v2 paths must never hit upstream');
+
+  // Allowed /v2 routes succeed and strip proxy-authorization + x-mirasim-*.
+  for (const [method, p] of [
+    ['GET', '/v2/machines'],
+    ['GET', '/v2/machines/member-seats'],
+    ['GET', '/v2/machines/seats'],
+    ['GET', '/v2/machines/space-316be/access'],
+    ['PUT', '/v2/machines/space-316be/credit/mode'],
+    ['PUT', '/v2/machines/space-316be/credit/prefer'],
+    ['POST', '/v2/gateway/session'],
+  ]) {
+    const res = await client.request({
+      path: p, method,
+      headers: { 'proxy-authorization': 'Basic secret', 'x-mirasim-sig': 'forged' },
+      body: method === 'GET' ? Buffer.alloc(0) : Buffer.from('{}'),
+    });
+    await readText(res);
+    assert.equal(res.statusCode, 200, `${method} ${p}`);
+    assert.equal(seen.at(-1).headers['proxy-authorization'], undefined);
+    assert.equal(seen.at(-1).headers['x-mirasim-sig'], undefined);
+  }
+
+  // Late /v2 401 from an old access token must NOT set forceRefresh on a newly adopted token.
+  const arrived = new Promise((r) => { v2Arrived = r; });
+  const inFlight = client.request({ path: '/v2/machines/space-316be/credit' });
+  await arrived;
+  v2Arrived = null;
+  writeCred('access-v2-fresh');
+  client.reloadCredential();
+  assert.equal(client.forceRefresh, false);
+  holdV2();
+  const staleRes = await inFlight;
+  await readText(staleRes);
+  assert.equal(staleRes.statusCode, 401);
+  assert.equal(client.forceRefresh, false, 'stale /v2 401 must not force-refresh newly adopted credentials');
+
+  // /v2 request honors AbortSignal while waiting on slow ensureAccess() refresh.
+  writeCred('access-expired', -60);
+  const refreshStarted = new Promise((r) => { refreshArrived = r; });
+  const ctrl = new AbortController();
+  const abortedV2 = client.request({ path: '/v2/machines', signal: ctrl.signal });
+  await refreshStarted;
+  ctrl.abort(Error('caller cancelled'));
+  await assert.rejects(abortedV2, /caller cancelled/);
+  holdRefresh();
+  await client.refreshFlight?.catch(() => {});
+});
+
+test('ensureAccess bounds reauth.reason, stops hammering /auth/refresh while reauth is set, and guards concurrent diskCredential', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-ensure-race-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  const file = path.join(tmp, 'setting.json');
+  const writeCred = (token, expOffsetSec = -60) => fs.writeFileSync(file, JSON.stringify({
+    type: 'mirasim', access_token: token, refresh_token: 'ref-' + token, device_private_key: key,
+    expired: new Date(Date.now() + expOffsetSec * 1000).toISOString(),
+  }), { mode: 0o600 });
+  writeCred('access-dead', -60);
+
+  let refreshCount = 0;
+  let refreshHandler = (req, res) => {
+    refreshCount++;
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'bad code with spaces & secret=xyz\n<script>' } }));
+  };
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => refreshHandler(req, res));
+  });
+  const origin = `http://127.0.0.1:${await listen(srv)}`;
+  t.after(() => close(srv));
+
+  const client = new RelayClient({ url: origin, auth_url: origin, setting_json: file, client_version: '0.0.354' });
+  const err1 = await client.ensureAccess().then(() => null, (e) => e);
+  assert.ok(isReauth(err1));
+  assert.equal(client.needsReauth().reason, 'HTTP 400', 'unsafe upstream error code must not be stored in reauth.reason');
+  assert.equal(refreshCount, 1);
+
+  // Repeating ensureAccess with the same dead credential must not hammer /auth/refresh.
+  const err2 = await client.ensureAccess().then(() => null, (e) => e);
+  assert.ok(isReauth(err2));
+  assert.equal(refreshCount, 1);
+
+  // Replacing setting.json clears reauth immediately and deduplicates concurrent diskCredential reads.
+  writeCred('access-fresh-long-token', 3600);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(file, future, future);
+  const realRead = fs.promises.readFile;
+  let asyncReads = 0;
+  fs.promises.readFile = function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(file)) asyncReads++;
+    return realRead.call(this, p, ...rest);
+  };
+  try {
+    await Promise.all([client.ensureAccess(), client.ensureAccess(), client.ensureAccess()]);
+  } finally {
+    fs.promises.readFile = realRead;
+  }
+  assert.equal(client.needsReauth(), null);
+  assert.equal(client.credential.access, 'access-fresh-long-token');
+  assert.equal(asyncReads, 1, 'concurrent diskCredential reloads share a single diskFlight');
+
+  // Stale in-flight diskCredential finishing after reloadCredential/refresh must NEVER revert to old token.
+  writeCred('access-stale-on-disk', 3600);
+  const t2 = new Date(Date.now() + 10000);
+  fs.utimesSync(file, t2, t2);
+  let releaseRead;
+  let readEntered;
+  const readStarted = new Promise((r) => { readEntered = r; });
+  const origRead = fs.promises.readFile;
+  fs.promises.readFile = async function (p, ...rest) {
+    if (path.resolve(String(p)) === path.resolve(file)) {
+      const data = await origRead.call(this, p, ...rest);
+      readEntered();
+      await new Promise((r) => { releaseRead = r; });
+      return data;
+    }
+    return origRead.call(this, p, ...rest);
+  };
+  let slowEnsure;
+  try {
+    slowEnsure = client.ensureAccess();
+    await readStarted;
+    // Meanwhile, a fresh credential is written and adopted via reloadCredential().
+    writeCred('access-brand-new-winner', 3600);
+    const t3 = new Date(Date.now() + 15000);
+    fs.utimesSync(file, t3, t3);
+    client.reloadCredential();
+    assert.equal(client.credential.access, 'access-brand-new-winner');
+    releaseRead();
+    await slowEnsure;
+  } finally {
+    fs.promises.readFile = origRead;
+  }
+  assert.equal(client.credential.access, 'access-brand-new-winner', 'stale diskCredential must never revert newer credentials');
+});
+
+test('.refresh-lock stale reclaim protects newly created locks, cleans dead .reclaim guards, and survives external unlink', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-lock-race-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const lock = path.join(tmp, 'setting.json.refresh-lock');
+  const guard = lock + '.reclaim';
+
+  // Dead .reclaim guard is cleaned up and subsequent reclaim succeeds.
+  fs.writeFileSync(lock, JSON.stringify({ pid: 999999999, at: Date.now() }) + '\n');
+  fs.writeFileSync(guard, JSON.stringify({ pid: 999999999, at: Date.now() }) + '\n');
+  assert.equal(tryReclaimStaleLock(lock, 60000), false, 'first pass cleans dead .reclaim guard');
+  assert.ok(!fs.existsSync(guard));
+  assert.equal(tryReclaimStaleLock(lock, 60000), true, 'second pass reclaims stale lock');
+  assert.ok(!fs.existsSync(lock));
+  assert.ok(!fs.existsSync(guard), '.reclaim guard is always removed in finally');
+
+  // If lock is replaced with a live lock between initial read and guard acquisition, do NOT unlink it.
+  fs.writeFileSync(lock, JSON.stringify({ pid: 999999999, at: Date.now() }) + '\n');
+  const origOpen = fs.openSync;
+  let swapped = false;
+  fs.openSync = function (p, flags, mode) {
+    if (!swapped && p === guard && flags === 'wx') {
+      swapped = true;
+      fs.unlinkSync(lock);
+      fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now() }) + '\n');
+    }
+    return origOpen.call(this, p, flags, mode);
+  };
+  try {
+    assert.equal(tryReclaimStaleLock(lock, 60000), false);
+    assert.ok(fs.existsSync(lock), 'newly acquired live lock must not be unlinked');
+    assert.ok(!fs.existsSync(guard));
+  } finally {
+    fs.openSync = origOpen;
+    try { fs.unlinkSync(lock); } catch { /* ignore */ }
+  }
+
+  // External removal of .refresh-lock while refresh is in flight must not throw out of finally.
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  const file = path.join(tmp, 'setting.json');
+  fs.writeFileSync(file, JSON.stringify({
+    type: 'mirasim', access_token: 'old-tok', refresh_token: 'old-ref', device_private_key: key,
+    expired: new Date(Date.now() - 60000).toISOString(),
+  }));
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      // Simulate external process/admin deleting the lock mid-refresh.
+      try { fs.unlinkSync(file + '.refresh-lock'); } catch { /* ignore */ }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ access_token: 'new-tok', refresh_token: 'new-ref', expires_in: 3600 }));
+    });
+  });
+  const origin = `http://127.0.0.1:${await listen(srv)}`;
+  t.after(() => close(srv));
+  const client = new RelayClient({ url: origin, auth_url: origin, setting_json: file, client_version: '0.0.354' });
+  await client.ensureAccess();
+  assert.equal(client.credential.access, 'new-tok');
+  assert.equal(client.refreshRetry, 0);
+});
+
+test('getTicket parses ISO expiresAt, rejects zero expiresIn, caps extreme Retry-After, and isolates stale ticketFlight on adopt', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-ticket-edge-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const key = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+  const file = path.join(tmp, 'setting.json');
+  const writeCred = (tok) => fs.writeFileSync(file, JSON.stringify({
+    type: 'mirasim', access_token: tok, refresh_token: 'ref-' + tok, device_private_key: key,
+    expired: new Date(Date.now() + 3600_000).toISOString(),
+  }));
+  writeCred('access-1');
+
+  let handler;
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => handler(req, res));
+  });
+  const origin = `http://127.0.0.1:${await listen(srv)}`;
+  t.after(() => close(srv));
+  const client = new RelayClient({ url: origin, auth_url: origin, setting_json: file, client_version: '0.0.354' });
+
+  // Expired ISO expiresAt is rejected (must not silently default to 600s).
+  handler = (_, res) => res.end(JSON.stringify({ ticket: 't-expired', expiresAt: '2020-01-01T00:00:00Z' }));
+  await assert.rejects(client.getTicket(), /Invalid device ticket expiry/);
+  client.ticketRetry = 0;
+
+  // Explicit expiresIn: 0 is rejected.
+  handler = (_, res) => res.end(JSON.stringify({ ticket: 't-zero', expiresIn: 0 }));
+  await assert.rejects(client.getTicket(), /Invalid device ticket expiry/);
+  client.ticketRetry = 0;
+
+  // Valid future ISO expiresAt is honored accurately.
+  const targetExp = Date.now() + 300_000;
+  handler = (_, res) => res.end(JSON.stringify({ ticket: 't-iso', expiresAt: new Date(targetExp).toISOString() }));
+  assert.equal(await client.getTicket(), 't-iso');
+  assert.ok(Math.abs(client.ticketExpires - targetExp) < 1000);
+
+  // Extreme Retry-After is capped at 1 hour; 401 clears ticketExpires as well as ticket.
+  client.ticketExpires = Date.now() + 60_000;
+  handler = (_, res) => { res.writeHead(401, { 'retry-after': '999999999' }); res.end('denied'); };
+  const t0 = Date.now();
+  await assert.rejects(client.getTicket(), /HTTP 401/);
+  assert.equal(client.ticket, '');
+  assert.equal(client.ticketExpires, 0);
+  assert.equal(client.forceRefresh, true);
+  assert.ok(client.ticketRetry <= t0 + 3_600_000 + 2000, 'Retry-After must be capped to 1 hour');
+
+  // Adopting fresh credentials while an old ticketFlight is in flight lets a new caller mint cleanly.
+  client.forceRefresh = false; client.ticketRetry = 0;
+  let releaseOldMint;
+  let oldMintArrived;
+  const oldStarted = new Promise((r) => { oldMintArrived = r; });
+  let mintSeq = 0;
+  handler = (_, res) => {
+    const id = ++mintSeq;
+    if (id === 1) {
+      oldMintArrived();
+      releaseOldMint = () => res.end(JSON.stringify({ ticket: 't-old', expiresIn: 600 }));
+      return;
+    }
+    res.end(JSON.stringify({ ticket: 't-fresh', expiresIn: 600 }));
+  };
+  const oldCall = client.getTicket();
+  await oldStarted;
+  writeCred('access-2-replaced');
+  const fut = new Date(Date.now() + 5000);
+  fs.utimesSync(file, fut, fut);
+  const newCall = client.getTicket();
+  assert.equal(await newCall, 't-fresh', 'new credentials must not join doomed old ticketFlight');
+  releaseOldMint();
+  await assert.rejects(oldCall, /Credentials changed while minting ticket/);
+  assert.equal(client.ticket, 't-fresh');
+});
+
+test('request() handles string https URLs, already-aborted signals, double error on reused socket retry, and string-encoded readText', async (t) => {
+  // String https URL selects https transport (not ERR_INVALID_PROTOCOL expecting http:).
+  const srv = http.createServer((req, res) => { res.writeHead(200); res.end('ok'); });
+  const port = await listen(srv);
+  t.after(() => close(srv));
+  await assert.rejects(
+    request(`https://127.0.0.1:${port}/`, { headersTimeout: 1000 }),
+    (err) => err.code !== 'ERR_INVALID_PROTOCOL',
+  );
+  // String http URL works with pooled transport.
+  const okRes = await request(`http://127.0.0.1:${port}/`);
+  assert.equal(await readText(okRes), 'ok');
+
+  // Already-aborted signal fails fast in request() and waitForShared() without unhandled rejections.
+  const aborted = AbortSignal.abort(Error('already-aborted'));
+  await assert.rejects(request(`http://127.0.0.1:${port}/`, { signal: aborted }), /already-aborted/);
+  const lateReject = Promise.reject(Error('shared-boom'));
+  await assert.rejects(waitForShared(lateReject, aborted), /already-aborted/);
+
+  // Double error event on abandoned reused socket must not reject an in-flight fresh-socket retry.
+  const origReq = http.request;
+  let attempts = 0;
+  http.request = function (...args) {
+    attempts++;
+    if (attempts === 1) {
+      const { EventEmitter } = require('node:events');
+      const fake = Object.assign(new EventEmitter(), {
+        reusedSocket: true,
+        setTimeout() {},
+        destroy() {},
+        end() {
+          queueMicrotask(() => {
+            fake.emit('error', Object.assign(Error('write EPIPE'), { code: 'EPIPE' }));
+            fake.emit('error', Object.assign(Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+          });
+        },
+      });
+      return fake;
+    }
+    return origReq.apply(this, args);
+  };
+  try {
+    const recovered = await request(`http://127.0.0.1:${port}/`);
+    assert.equal(attempts, 2);
+    assert.equal(await readText(recovered), 'ok');
+  } finally {
+    http.request = origReq;
+  }
+
+  // readText handles string-encoded streams safely and enforces UTF-8 byte limits.
+  const { PassThrough } = require('node:stream');
+  const s1 = new PassThrough();
+  s1.setEncoding('utf8');
+  s1.end('你好');
+  assert.equal(await readText(s1, 6), '你好');
+
+  const s2 = new PassThrough();
+  s2.setEncoding('utf8');
+  s2.end('你好'); // 6 UTF-8 bytes > 4 byte limit (even though UTF-16 length is 2)
+  await assert.rejects(readText(s2, 4), /exceeds buffer limit/);
+
+  const s3 = new PassThrough();
+  s3.end();
+  assert.equal(await readText(s3), '');
 });
