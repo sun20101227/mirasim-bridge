@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -48,7 +49,7 @@ def _fallback_host_files(host_dir=None):
     web_dir = base / 'web' if (base / 'web').is_dir() else base.parent / 'web'
     if web_dir.is_dir():
         for entry in sorted(web_dir.iterdir()):
-            if entry.is_file() and WEB_ASSET_NAME_RE.fullmatch(entry.name) and entry.suffix.lower() in FALLBACK_WEB_EXTENSIONS:
+            if not entry.is_symlink() and entry.is_file() and WEB_ASSET_NAME_RE.fullmatch(entry.name) and entry.suffix.lower() in FALLBACK_WEB_EXTENSIONS:
                 web_name = 'web/' + entry.name
                 files.setdefault(web_name, '/app/' + web_name)
     return files
@@ -70,7 +71,9 @@ def _host_files_from_manifest(manifest):
         if req not in files:
             raise ValueError('Manifest missing required host file: ' + req)
     for spec in raw_assets.values():
-        if not isinstance(spec, list) or not spec or not isinstance(spec[0], str) or not WEB_ASSET_NAME_RE.fullmatch(spec[0]):
+        if (not isinstance(spec, list) or len(spec) != 2
+                or not isinstance(spec[0], str) or not WEB_ASSET_NAME_RE.fullmatch(spec[0])
+                or not isinstance(spec[1], str)):
             raise ValueError('Invalid panel asset entry in manifest')
         web_name = 'web/' + spec[0]
         files.setdefault(web_name, '/app/' + web_name)
@@ -163,15 +166,31 @@ def atomic_json(file, data):
             finally:
                 os.close(directory_fd)
     finally:
-        if temp.exists():
+        try:
             temp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def https_url(value):
+    if not isinstance(value, str) or not value or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value):
+        raise ValueError('A credential-free HTTPS URL is required')
     u = urlsplit(value)
-    if u.scheme != 'https' or not u.hostname or u.username or u.password or u.fragment:
+    try:
+        port = u.port
+    except ValueError:
+        raise ValueError('A credential-free HTTPS URL is required') from None
+    if (u.scheme != 'https' or not u.hostname or '@' in u.netloc
+            or u.username is not None or u.password is not None or u.fragment
+            or (port is not None and not 1 <= port <= 65535)):
         raise ValueError('A credential-free HTTPS URL is required')
     return value
+
+
+def _valid_github_repo(repository):
+    if not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+        return False
+    return all(seg not in ('.', '..') for seg in repository.split('/'))
 
 
 class HTTPSRedirects(HTTPRedirectHandler):
@@ -183,7 +202,7 @@ class HTTPSRedirects(HTTPRedirectHandler):
 def release_source(url):
     u = urlsplit(https_url(url))
     match = re.fullmatch(r'/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/(latest/download|download/(v\d+\.\d+\.\d+))/deploy\.json', u.path)
-    if u.hostname != 'github.com' or u.port not in (None, 443) or u.query or not match:
+    if u.hostname != 'github.com' or u.port not in (None, 443) or u.query or not match or not _valid_github_repo(match[1]):
         return {'kind': 'custom'}
     return {'kind': 'github_latest' if match[2] == 'latest/download' else 'github_pinned',
             'repository': match[1], 'pinned_version': match[3][1:] if match[3] else None}
@@ -239,23 +258,23 @@ def fetch_manifest(url, repository):
 
 
 def validate_manifest(data, repository):
-    if not isinstance(data, dict) or not re.fullmatch(r'\d+\.\d+\.\d+', str(data.get('version', ''))):
+    if not isinstance(data, dict) or not isinstance(data.get('version'), str) or not re.fullmatch(r'\d+\.\d+\.\d+', data['version']):
         raise ValueError('Invalid release version')
-    if not re.fullmatch(re.escape(repository) + r'@sha256:[0-9a-f]{64}', str(data.get('image', ''))):
+    if not isinstance(data.get('image'), str) or not re.fullmatch(re.escape(repository) + r'@sha256:[0-9a-f]{64}', data['image']):
         raise ValueError('Release must pin a digest in the configured image repository')
     return {key: data[key] for key in ('version', 'image')}
 
 
 def remote_url(repository, target):
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
+    if not _valid_github_repo(repository):
         raise ValueError('Expected GitHub owner/repository')
-    if not re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', target):
+    if not isinstance(target, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', target):
         raise ValueError('Invalid remote target')
     return f'https://raw.githubusercontent.com/{repository}/deploy-control/remote-control/{target}.json'
 
 
 def remote_command_signature(data, hmac_key):
-    key = (hmac_key or '').strip()
+    key = (hmac_key or '').strip() if isinstance(hmac_key, str) else ''
     if len(key) < 32:
         raise ValueError('Remote command HMAC key must have at least 32 characters')
     canonical = f"{data['id']}:{data['target']}:{data['action']}:{data['issued_at']}:{data['expires_at']}".encode('utf-8')
@@ -267,7 +286,8 @@ def validate_remote_command(data, remote, now=None):
     required = {'id', 'target', 'action', 'issued_at', 'expires_at'}
     if not isinstance(data, dict) or not (required <= set(data) <= (required | {'sig'})):
         raise ValueError('Invalid remote command fields')
-    if not re.fullmatch(r'[0-9a-f]{32}', str(data['id'])) or data['target'] != remote['target']:
+    if (not isinstance(data['id'], str) or not re.fullmatch(r'[0-9a-f]{32}', data['id'])
+            or not isinstance(data['target'], str) or data['target'] != remote['target']):
         raise ValueError('Invalid remote command identity')
     if data['action'] not in ('deploy', 'rollback'):
         raise ValueError('Unsupported remote action')
@@ -281,8 +301,10 @@ def validate_remote_command(data, remote, now=None):
     # Optional defense-in-depth: when hmac_key_file is configured, a compromised
     # Git push token alone cannot authorize root host deployments without the
     # separate host-local / Actions-secret HMAC key.
-    key_file = remote.get('hmac_key_file')
-    if key_file:
+    if 'hmac_key_file' in remote and remote['hmac_key_file'] is not None:
+        key_file = remote['hmac_key_file']
+        if not isinstance(key_file, str) or not key_file.strip():
+            raise ValueError('Invalid remote command HMAC key configuration')
         expected = remote_command_signature(data, Path(key_file).read_text(encoding='utf-8'))
         provided = data.get('sig', '')
         if not provided or not hmac.compare_digest(provided, expected):
@@ -293,7 +315,9 @@ def validate_remote_command(data, remote, now=None):
 def fetch_remote_command(remote):
     from urllib.request import Request
     url = remote_url(remote['repository'], remote['target'])
-    req = Request(url + '?poll=' + str(int(time.time())), headers={'Cache-Control': 'no-cache'})
+    req = Request(url + '?poll=' + str(int(time.time())),
+                  headers={'Cache-Control': 'no-cache, no-store', 'Pragma': 'no-cache',
+                           'User-Agent': 'mirasim-bridge-updater'})
     with build_opener(HTTPSRedirects()).open(req, timeout=20) as response:
         raw = response.read(4097)
     if len(raw) > 4096:
@@ -344,6 +368,7 @@ def command(args, timeout=180):
         detail = result.stderr.lower()
         code = 'docker_operation_failed'
         for marker, category in [('is not running', 'container_not_running'), ('no such image', 'image_missing'),
+                                 ('no such container:path', 'path_missing'), ('could not find the file', 'path_missing'),
                                  ('no such container', 'container_missing'), ('no space left', 'disk_full'),
                                  ('permission denied', 'permission_denied'), ('cannot connect to the docker daemon', 'docker_unavailable')]:
             if marker in detail:
@@ -357,39 +382,55 @@ class Agent:
     def __init__(self, config, run=command, fetch=fetch_manifest, pause=time.sleep):
         self.cfg, self.run, self.fetch, self.pause = config, run, fetch, pause
         https_url(config['manifest_url'])
-        if not re.fullmatch(r'[a-z0-9.-]+(?::\d+)?/[a-z0-9._/-]+', config['image_repository']):
+        image_repo = config.get('image_repository')
+        if (not isinstance(image_repo, str)
+                or not re.fullmatch(r'[a-z0-9.-]+(?::\d+)?/[a-z0-9._/-]+', image_repo)
+                or any(seg in ('', '.', '..') for seg in image_repo.split('/'))):
             raise ValueError('Invalid image repository')
         self.project = Path(config['project_dir']).resolve(strict=True)
         self.state_file = Path(config['state_dir']) / 'state.json'
-        self.state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {'phase': 'idle'}
+        self.state = json.loads(self.state_file.read_text(encoding='utf-8')) if self.state_file.exists() else {'phase': 'idle'}
+        if not isinstance(self.state, dict):
+            raise ValueError('Invalid deployment state file')
         self.lock, self.data_lock = threading.Lock(), threading.RLock()
         self.worker = None
         self.host_dir = Path(config.get('host_dir') or HOST_DIR)
         self.self_update = config.get('self_update', True) is True
         self.prune_images = config.get('prune_old_images', True) is True
         self.targets = config['targets']
-        if not self.targets or len(self.targets) > 32:
+        if not isinstance(self.targets, list) or not self.targets or len(self.targets) > 32:
             raise ValueError('Configure between 1 and 32 bridge targets')
         names = []
         for target in self.targets:
-            name = target['name']
-            if not re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', name) or name in names:
+            if not isinstance(target, dict):
+                raise ValueError('Invalid target definition')
+            name = target.get('name')
+            if not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', name) or name in names:
                 raise ValueError('Target names must be unique')
             names.append(name)
+            if not isinstance(target.get('compose_file'), str) or not target['compose_file']:
+                raise ValueError('Target compose_file is required')
+            if target.get('env_file') is not None and not isinstance(target.get('env_file'), str):
+                raise ValueError('Invalid target env_file')
             for field in ('compose_file', 'env_file'):
                 if target.get(field):
                     p = (self.project / target[field]).resolve(strict=True)
                     if self.project not in p.parents or not p.is_file():
                         raise ValueError('Target file must be inside the project directory')
-        if not 10 <= config.get('health_timeout_sec', 180) <= 600:
+        health_timeout = config.get('health_timeout_sec', 180)
+        if type(health_timeout) is not int or not 10 <= health_timeout <= 600:
             raise ValueError('health_timeout_sec must be 10..600')
         if config.get('remote_control'):
             remote = config['remote_control']
             remote_url(remote['repository'], remote['target'])
             if type(remote.get('enrolled_at')) is not int or remote['enrolled_at'] < 1:
                 raise ValueError('Remote enrollment timestamp required')
-            if not 10 <= remote.get('interval_sec', 30) <= 300:
+            interval = remote.get('interval_sec', 30)
+            if type(interval) is not int or not 10 <= interval <= 300:
                 raise ValueError('Remote interval must be 10..300 seconds')
+            if 'hmac_key_file' in remote and remote['hmac_key_file'] is not None:
+                if not isinstance(remote['hmac_key_file'], str) or not remote['hmac_key_file'].strip():
+                    raise ValueError('Invalid remote HMAC key file')
 
     def save(self, **patch):
         with self.data_lock:
@@ -424,11 +465,14 @@ class Agent:
         if not parent.is_dir():
             return
         for entry in parent.iterdir():
-            if entry.is_dir() and entry.name.startswith('stage-'):
+            if not entry.is_symlink() and entry.is_dir() and entry.name.startswith('stage-'):
                 shutil.rmtree(entry, ignore_errors=True)
 
     def stage_host_files(self, image, job):
         import shutil
+        if not isinstance(job, str) or not re.fullmatch(r'[0-9a-f]{12,64}', job):
+            job = secrets.token_hex(12)
+        self.state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         stage = self.state_file.parent / ('stage-' + job)
         if stage.exists():
             shutil.rmtree(stage)
@@ -446,13 +490,15 @@ class Agent:
                 try:
                     self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
                 except DeploymentError as exc:
-                    if exc.code != 'docker_operation_failed':
+                    if exc.code not in ('path_missing', 'docker_operation_failed'):
                         raise
                     # Older pre-manifest release image (<= v0.11.0): fall back to known host files.
                     has_manifest = False
-                    if manifest_dest.exists():
+                    if manifest_dest.exists() or manifest_dest.is_symlink():
                         manifest_dest.unlink()
                 if has_manifest:
+                    if manifest_dest.is_symlink() or not manifest_dest.is_file():
+                        raise ValueError('Release image manifest must be a regular file')
                     manifest_raw = manifest_dest.read_bytes()
                     if not manifest_raw:
                         raise ValueError('Release image is missing a host file')
@@ -475,11 +521,14 @@ class Agent:
             finally:
                 try:
                     self.run(['docker', 'rm', '-f', container])
-                except RuntimeError:
+                except Exception:
                     pass
             changed = []
             for name in target_files:
-                data = (stage / name).read_bytes()
+                staged_file = stage / name
+                if staged_file.is_symlink() or not staged_file.is_file():
+                    raise ValueError('Release image host file must be a regular file')
+                data = staged_file.read_bytes()
                 if not data:
                     raise ValueError('Release image is missing a host file')
                 if name.endswith('.py'):
@@ -504,14 +553,23 @@ class Agent:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, dest)
+            if os.name == 'posix':
+                directory_fd = os.open(str(dest.parent), os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
         finally:
-            if tmp.exists():
+            try:
                 tmp.unlink()
+            except FileNotFoundError:
+                pass
 
     def apply_host_files(self, stage):
         import shutil
         if not stage or not stage['changed']:
             return False
+        self.state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         backup = self.state_file.parent / 'host-backup'
         if backup.exists():
             shutil.rmtree(backup)
@@ -531,19 +589,36 @@ class Agent:
         backup, changed = self.state.get('host_backup'), self.state.get('host_changed') or []
         if not backup or not changed:
             return False
+        backup_dir = Path(backup)
+        if backup_dir.is_symlink() or not backup_dir.is_dir():
+            raise DeploymentError('host_backup_missing')
+        backup_root = backup_dir.resolve(strict=True)
+        host_root = self.host_dir.resolve()
         for name in changed:
-            source = Path(backup) / name
+            if not isinstance(name, str) or name.startswith('/') or '\\' in name or '..' in name.split('/'):
+                raise DeploymentError('invalid_host_backup_entry')
+            dest = (host_root / name).resolve()
+            if host_root not in dest.parents:
+                raise DeploymentError('invalid_host_backup_entry')
+            source = backup_root / name
+            if source.is_symlink():
+                raise DeploymentError('invalid_host_backup_entry')
             if source.exists():
-                self.install_host_file(source, self.host_dir / name)
+                resolved_src = source.resolve(strict=True)
+                if backup_root not in resolved_src.parents or not resolved_src.is_file():
+                    raise DeploymentError('invalid_host_backup_entry')
+                self.install_host_file(resolved_src, dest)
             else:
                 try:
-                    (self.host_dir / name).unlink()  # did not exist before that release
+                    dest.unlink()  # did not exist before that release
                 except FileNotFoundError:
                     pass
         self.save(host_changed=[], host_restored=list(changed))
         return any(name in SERVICE_FILES for name in changed)
 
     def schedule_service_restart(self, job):
+        if not isinstance(job, str) or not re.fullmatch(r'[0-9a-f]{12,64}', job):
+            job = secrets.token_hex(12)
         # Restart ourselves from outside this cgroup, after the journal is on disk.
         try:
             self.run(['systemd-run', '--on-active=3', '--unit', 'mirasim-deploy-restart-' + job, '--quiet',
@@ -618,7 +693,7 @@ class Agent:
                 if self.state.get('phase') == 'activating' and health['version'] != self.state.get('version'):
                     raise ValueError('Running version differs from target')
                 allowed = ('version', 'backend', 'managed', 'reachable', 'schedulable', 'upstream_ready')
-                self.save(target_health={**self.state.get('target_health', {}), target['name']: {k: health[k] for k in allowed if k in health}})
+                self.save(target_health={**(self.state.get('target_health') or {}), target['name']: {k: health[k] for k in allowed if k in health}})
                 return
             except (RuntimeError, ValueError):
                 self.pause(3)
@@ -632,7 +707,10 @@ class Agent:
             restart = self.restore_host_files()
         except Exception as exc:
             failures.append(self.failure_detail('restore_host', exc))
-        for item in self.state['snapshots']:
+        snapshots = list(self.state.get('snapshots') or ())
+        if not snapshots:
+            failures.append({'step': 'restore_container', 'code': 'missing_snapshots'})
+        for item in snapshots:
             step = 'restore_image'
             try:
                 self.run(['docker', 'tag', item['image'], LOCAL_IMAGE])
@@ -642,14 +720,27 @@ class Agent:
                 self.ready(item['target'])
             except Exception as exc:
                 failures.append(self.failure_detail(step, exc, item['target']))
-        try:
-            self.run(['docker', 'tag', self.state['previous_tag'], LOCAL_IMAGE])
-        except Exception as exc:
-            failures.append(self.failure_detail('restore_tag', exc))
+        previous_tag = self.state.get('previous_tag')
+        if not isinstance(previous_tag, str) or not previous_tag:
+            failures.append({'step': 'restore_tag', 'code': 'missing_previous_tag'})
+        else:
+            try:
+                self.run(['docker', 'tag', previous_tag, LOCAL_IMAGE])
+            except Exception as exc:
+                failures.append(self.failure_detail('restore_tag', exc))
         self.save(phase='rollback_failed' if failures else 'rolled_back', host_restart=restart, recovery_errors=failures,
                   error='Recovery incomplete; see recovery_errors' if failures else None)
         if restart:
-            self.schedule_service_restart(self.state.get('job_id') or secrets.token_hex(6))
+            self.schedule_service_restart(self.state.get('job_id') or secrets.token_hex(12))
+
+    @staticmethod
+    def _normalize_image_id(value):
+        if not isinstance(value, str):
+            return None
+        v = value.strip().lower()
+        if not re.fullmatch(r'(?:sha256:)?[0-9a-f]{12,64}', v):
+            return None
+        return v[7:] if v.startswith('sha256:') else v
 
     def prune_old_images(self, snapshots=None, previous_tag=None):
         """Remove older bridge images from the configured repository while preserving
@@ -657,26 +748,30 @@ class Agent:
         and any image still referenced by a container (never passes -f)."""
         if not self.prune_images:
             return []
-        keep = set()
-        if isinstance(previous_tag, str) and previous_tag:
-            keep.add(previous_tag)
+        keep_norm = set()
+        prev_norm = self._normalize_image_id(previous_tag)
+        if prev_norm:
+            keep_norm.add(prev_norm)
         for item in snapshots or ():
             img = item.get('image') if isinstance(item, dict) else None
-            if isinstance(img, str) and img:
-                keep.add(img)
+            img_norm = self._normalize_image_id(img)
+            if img_norm:
+                keep_norm.add(img_norm)
         current_id = self.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', LOCAL_IMAGE]).strip()
-        if not current_id:
+        current_norm = self._normalize_image_id(current_id)
+        if not current_norm:
             return []
-        keep.add(current_id)
+        keep_norm.add(current_norm)
         raw = self.run(['docker', 'images', '--no-trunc', '--format', '{{.ID}}', self.cfg['image_repository']])
         seen, removed = set(), []
         for line in raw.splitlines():
             img_id = line.strip()
-            if not img_id or img_id in seen or img_id in keep:
+            norm = self._normalize_image_id(img_id)
+            if not norm or norm in seen:
                 continue
-            if not re.fullmatch(r'(?:sha256:)?[0-9a-f]{12,64}', img_id):
+            if any(norm == k or k.startswith(norm) or norm.startswith(k) for k in keep_norm):
                 continue
-            seen.add(img_id)
+            seen.add(norm)
             try:
                 self.run(['docker', 'image', 'rm', img_id], timeout=60)
                 removed.append(img_id)
@@ -746,20 +841,21 @@ class Agent:
         if not self.lock.acquire(blocking=False):
             return False
         try:
-            if (recover and not self.state.get('snapshots')) or (not recover and self.state.get('phase') == 'rollback_failed'):
+            if ((recover and (not self.state.get('snapshots') or not self.state.get('previous_tag')))
+                    or (not recover and self.state.get('phase') == 'rollback_failed')):
                 self.lock.release()
                 return False
             patch = {}
             if remote_command is not None:
                 remote_command = validate_remote_command(remote_command, self.cfg['remote_control'])
-                last = self.state.get('remote_command', {})
-                if remote_command['issued_at'] <= last.get('issued_at', 0):
+                last = self.state.get('remote_command') or {}
+                if remote_command['issued_at'] <= last.get('issued_at', 0) or remote_command['id'] == last.get('id'):
                     self.lock.release()
                     return False
                 patch['remote_command'] = remote_command
             if not recover:
                 patch.update(phase='checking', job_id=secrets.token_hex(12), version=None, error=None, failure=None, recovery_errors=[])
-            elif remote_command is not None:
+            else:
                 patch.update(phase='rolling_back', job_id=secrets.token_hex(12), error=None)
             if patch:
                 # Claim durably before starting work: a restart cannot replay a command.
@@ -790,8 +886,9 @@ def handler(agent, token):
             # Closing a socket with unread request bytes sends a TCP reset, which can reach the
             # client before the error reply. Drain small bodies; close the connection either way.
             self.close_connection = True
-            length = self.headers.get('Content-Length', '')
-            if not self.headers.get('Transfer-Encoding') and length.isdigit() and int(length) <= limit:
+            lengths = self.headers.get_all('Content-Length', [])
+            length = lengths[0].strip() if len(lengths) == 1 else ''
+            if not self.headers.get_all('Transfer-Encoding', []) and length.isascii() and length.isdigit() and int(length) <= limit:
                 try:
                     self.rfile.read(int(length))
                 except OSError:
@@ -825,11 +922,23 @@ def handler(agent, token):
                 self.discard_body()
                 return self.reply(404, {'error': 'not found'})
             # The caller cannot supply commands, images, paths, or download URLs.
-            if self.headers.get('Transfer-Encoding') or self.headers.get('Content-Length', '0') not in ('0', '2'):
+            lengths = self.headers.get_all('Content-Length', [])
+            if self.headers.get_all('Transfer-Encoding', []) or len(lengths) > 1:
                 self.discard_body()
                 return self.reply(400, {'error': 'only an empty body or {} is accepted'})
-            if self.headers.get('Content-Length') == '2' and self.rfile.read(2) != b'{}':
-                return self.reply(400, {'error': 'only {} is accepted'})
+            length = lengths[0].strip() if lengths else '0'
+            if length not in ('0', '2'):
+                self.discard_body()
+                return self.reply(400, {'error': 'only an empty body or {} is accepted'})
+            if length == '2':
+                try:
+                    raw = self.rfile.read(2)
+                except OSError:
+                    self.close_connection = True
+                    return self.reply(400, {'error': 'only {} is accepted'})
+                if raw != b'{}':
+                    self.close_connection = True
+                    return self.reply(400, {'error': 'only {} is accepted'})
             try:
                 started = agent.start(recover=self.path.endswith('/rollback'))
                 self.reply(202 if started else 409, agent.status())
@@ -842,40 +951,54 @@ def serve(config):
     import fcntl
     agent = Agent(config)
     agent.state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_file = open(agent.state_file.parent / 'agent.lock', 'a')
-    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    token = Path(config['token_file']).read_text().strip()
-    if len(token) < 32:
-        raise ValueError('Deployment token must have at least 32 characters')
-    # A reverse proxy/SSH tunnel owns external TLS; never expose plaintext here.
-    selected = handler(agent, token)
-    if config.get('panel'):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('panel_host', Path(__file__).with_name('panel-host.py'))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        panel_token = Path(config['panel']['token_file']).read_text().strip()
-        if not re.fullmatch(r'[a-f0-9]{64}', panel_token):
-            raise ValueError('Invalid panel key')
-        selected = module.handler(agent, panel_token, selected, atomic_json)
-    server = BoundedHTTPServer(('127.0.0.1', config.get('port', 8790)), selected)
-    if agent.state.get('phase') in ('activating', 'rolling_back'):
-        agent.start(recover=True)
-    elif agent.state.get('phase') in ACTIVE:
-        agent.save(phase='failed', error='Release preparation interrupted; containers unchanged')
-        agent.cleanup_stale_stages()
-    else:
-        agent.cleanup_stale_stages()
+    lock_fd = os.open(str(agent.state_file.parent / 'agent.lock'), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    lock_file = os.fdopen(lock_fd, 'a')
+    server = None
+    selected = None
     stopped = threading.Event()
     poller = None
-    if config.get('remote_control'):
-        poller = threading.Thread(target=RemotePoller(agent).run, args=(stopped,), daemon=True)
-        poller.start()
     try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        token = Path(config['token_file']).read_text(encoding='utf-8').strip()
+        if len(token) < 32 or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in token):
+            raise ValueError('Deployment token must have at least 32 characters')
+        port = config.get('port', 8790)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('Invalid listen port')
+        # A reverse proxy/SSH tunnel owns external TLS; never expose plaintext here.
+        selected = handler(agent, token)
+        if config.get('panel'):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('panel_host', Path(__file__).with_name('panel-host.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            panel_token = Path(config['panel']['token_file']).read_text(encoding='utf-8').strip()
+            if not re.fullmatch(r'[a-f0-9]{64}', panel_token):
+                raise ValueError('Invalid panel key')
+            selected = module.handler(agent, panel_token, selected, atomic_json)
+        server = BoundedHTTPServer(('127.0.0.1', port), selected)
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, 'SIGTERM'):
+            def _stop_on_signal(*_):
+                threading.Thread(target=server.shutdown, daemon=True).start()
+            try:
+                signal.signal(signal.SIGTERM, _stop_on_signal)
+            except (ValueError, OSError):
+                pass
+        agent.cleanup_stale_stages()
+        if agent.state.get('phase') in ('activating', 'rolling_back'):
+            agent.start(recover=True)
+        elif agent.state.get('phase') in ACTIVE:
+            agent.save(phase='failed', error='Release preparation interrupted; containers unchanged')
+        if config.get('remote_control'):
+            poller = threading.Thread(target=RemotePoller(agent).run, args=(stopped,), daemon=True)
+            poller.start()
         server.serve_forever()
     finally:
         stopped.set()
-        server.server_close()
+        if server is not None:
+            server.server_close()
+        if selected is not None and hasattr(selected, 'console'):
+            selected.console.close()
         if poller:
             poller.join(25)
         if agent.worker:
@@ -908,16 +1031,21 @@ def install(args):
     agent.snapshot()  # Prove Docker access and standard Compose topology first.
     destination = Path('/opt/mirasim-deploy/deploy-agent.py')
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-    shutil.copyfile(__file__, destination)
+    if Path(__file__).resolve() != destination.resolve():
+        shutil.copyfile(__file__, destination)
+    os.chmod(destination, 0o755)
     manifest_src = _manifest_path()
-    if manifest_src is not None:
-        shutil.copyfile(manifest_src, destination.parent / 'manifest.json')
+    manifest_dest = destination.parent / 'manifest.json'
+    if manifest_src is not None and manifest_src.resolve() != manifest_dest.resolve():
+        shutil.copyfile(manifest_src, manifest_dest)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     token = secrets.token_hex(32)
     for name, value in [('api.key', token + '\n'), ('auth.header', 'Authorization: Bearer ' + token + '\n')]:
         fd = os.open(str(directory / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
     atomic_json(config_file, config)
     executable = str(Path(sys.executable).resolve())
     if any(c in executable for c in ' \n\r%'):
@@ -927,7 +1055,7 @@ def install(args):
             f'ExecStart={executable} {destination} serve --config {config_file}\n'
             'Restart=on-failure\nRestartSec=5\nTimeoutStopSec=30\n'
             '[Install]\nWantedBy=multi-user.target\n')
-    Path('/etc/systemd/system/mirasim-deploy.service').write_text(unit)
+    Path('/etc/systemd/system/mirasim-deploy.service').write_text(unit, encoding='utf-8')
     command(['systemctl', 'daemon-reload'])
     command(['systemctl', 'enable', '--now', 'mirasim-deploy.service'])
     print('Installed on 127.0.0.1:8790; token header: /etc/mirasim-deploy/auth.header')
@@ -942,7 +1070,7 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
                   destination=Path('/opt/mirasim-deploy/deploy-agent.py')):
     require_linux_root()
     remote_url(args.repository, args.target)
-    config = json.loads(config_file.read_text())
+    config = json.loads(config_file.read_text(encoding='utf-8'))
     existing = config.get('remote_control')
     # Preserve enrollment on a repeat setup of the same target.
     enrolled = existing['enrolled_at'] if existing and existing['repository'] == args.repository and existing['target'] == args.target else int(time.time()) + 1
@@ -951,7 +1079,7 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
     hmac_key_file = getattr(args, 'hmac_key_file', None) or (existing.get('hmac_key_file') if isinstance(existing, dict) else None)
     if hmac_key_file:
         key_path = Path(hmac_key_file).resolve(strict=True)
-        if len(key_path.read_text(encoding='utf-8').strip()) < 32:
+        if not key_path.is_file() or len(key_path.read_text(encoding='utf-8').strip()) < 32:
             raise ValueError('Remote command HMAC key must have at least 32 characters')
         remote_cfg['hmac_key_file'] = str(key_path)
     config['remote_control'] = remote_cfg
@@ -968,11 +1096,13 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
             os.fsync(stream.fileno())
         os.replace(tmp, destination)
     finally:
-        if tmp.exists():
+        try:
             tmp.unlink()
+        except FileNotFoundError:
+            pass
     manifest_src = _manifest_path()
-    if manifest_src is not None and manifest_src != destination.parent / 'manifest.json':
-        manifest_dest = destination.parent / 'manifest.json'
+    manifest_dest = destination.parent / 'manifest.json'
+    if manifest_src is not None and manifest_src.resolve() != manifest_dest.resolve():
         m_tmp = manifest_dest.with_name(manifest_dest.name + '.' + secrets.token_hex(8) + '.tmp')
         try:
             fd = os.open(str(m_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
@@ -982,8 +1112,10 @@ def enable_remote(args, run=command, config_file=Path('/etc/mirasim-deploy/confi
                 os.fsync(stream.fileno())
             os.replace(m_tmp, manifest_dest)
         finally:
-            if m_tmp.exists():
+            try:
                 m_tmp.unlink()
+            except FileNotFoundError:
+                pass
     atomic_json(config_file, config)
     run(['systemctl', 'restart', 'mirasim-deploy.service'])
     run(['systemctl', 'is-active', '--quiet', 'mirasim-deploy.service'])
@@ -1012,7 +1144,7 @@ def main():
     elif args.action == 'enable-remote':
         enable_remote(args)
     else:
-        config = json.loads(Path(args.config).read_text())
+        config = json.loads(Path(args.config).read_text(encoding='utf-8'))
         config['_config_file'] = str(Path(args.config).resolve())
         serve(config)
 

@@ -4,8 +4,13 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
+import os
 import re
 import secrets
+import select
+import socket
+import stat
 import sys
 import threading
 import time
@@ -26,7 +31,13 @@ def _load_assets():
     for candidate in (here / 'manifest.json', here.parent / 'manifest.json'):
         if candidate.is_file():
             data = json.loads(candidate.read_text(encoding='utf-8'))
-            return {route: tuple(spec) for route, spec in data['panel_assets'].items()}
+            assets = {}
+            for route, spec in data['panel_assets'].items():
+                if (isinstance(spec, list) and len(spec) == 2
+                        and isinstance(spec[0], str) and _ASSET_NAME_RE.fullmatch(spec[0])
+                        and isinstance(spec[1], str)):
+                    assets[route] = (spec[0], spec[1])
+            return assets
     # First upgrade hop from a pre-manifest host agent (<= v0.11.0) installs
     # deploy-agent.py, panel-host.py and web/* before manifest.json exists on disk.
     # Discover web/* with a strict extension allowlist so the service restarts cleanly.
@@ -34,7 +45,7 @@ def _load_assets():
     web_dir = here / 'web' if (here / 'web').is_dir() else here.parent / 'web'
     if web_dir.is_dir():
         for entry in sorted(web_dir.iterdir()):
-            if not entry.is_file() or not _ASSET_NAME_RE.fullmatch(entry.name):
+            if entry.is_symlink() or not entry.is_file() or not _ASSET_NAME_RE.fullmatch(entry.name):
                 continue
             mime = _FALLBACK_ASSET_MIMES.get(entry.suffix.lower())
             if not mime or entry.name == 'index.html':
@@ -45,7 +56,7 @@ def _load_assets():
 
 ASSETS = _load_assets()
 SECURITY_HEADERS = {'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
-                    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'"}
+                    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"}
 HOST_OPERATIONS = {'targets', 'deployment', 'events', 'release/check', 'release/follow-latest',
                    'deploy', 'rollback', 'start', 'stop', 'attach'}
 HOST_INTERNAL_OPS = {'profile/info'}
@@ -55,7 +66,10 @@ FALLBACK_READ_OPS = {'status', 'summary', 'models', 'profiles', 'groups', 'accou
                      'membership/refresh', 'usage', 'reauth', 'space-credit', 'space-members',
                      'space-backend'}
 OP_RE = re.compile(r'[a-z][a-z0-9/-]{0,63}')
+_PROFILE_RE = re.compile(r'[a-z][a-z0-9_-]{0,39}')
+_PANEL_KEY_RE = re.compile(r'[a-f0-9]{64}')
 MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024
+_BRIDGE_HTTP_TIMEOUT = 55
 _HTTP_POOL_MAX_PER_ENDPOINT = 4
 _HTTP_POOL_IDLE_TTL = 45.0
 _REUSED_CONN_ERRORS = (
@@ -78,16 +92,104 @@ def asset_web_dir():
     return here / 'web' if (here / 'web').is_dir() else here.parent / 'web'
 
 
+def _validate_https_origin(value):
+    if not isinstance(value, str) or not value or any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value):
+        raise ValueError('Panel origin must be an HTTPS origin without a path')
+    parsed = urlsplit(value)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError('Panel origin must be an HTTPS origin without a path') from None
+    if (parsed.scheme != 'https' or not parsed.hostname or '@' in parsed.netloc
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path or parsed.query or parsed.fragment
+            or (port is not None and not 1 <= port <= 65535)):
+        raise ValueError('Panel origin must be an HTTPS origin without a path')
+    return value
+
+
+def _read_mounted_regular_file(mount_src, rel_parts, filename, max_bytes=65536):
+    """Read a regular file inside a container-writable mount without following symlinks."""
+    if not filename or '/' in filename or '\\' in filename or filename in ('.', '..'):
+        return None
+    for part in rel_parts:
+        if not part or '/' in part or '\\' in part or part in ('.', '..'):
+            return None
+    try:
+        mount_root = mount_src.resolve(strict=True)
+    except OSError:
+        return None
+    if not mount_root.is_dir():
+        return None
+
+    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    o_directory = getattr(os, 'O_DIRECTORY', 0)
+    if o_nofollow and os.open in os.supports_dir_fd:
+        dir_fd = None
+        file_fd = None
+        try:
+            dir_fd = os.open(str(mount_root), os.O_RDONLY | o_directory)
+            for part in rel_parts:
+                next_fd = os.open(part, os.O_RDONLY | o_directory | o_nofollow, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            file_fd = os.open(filename, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return None
+            with os.fdopen(file_fd, 'rb') as stream:
+                file_fd = None
+                raw = stream.read(max_bytes + 1)
+            return raw if len(raw) <= max_bytes else None
+        except OSError:
+            return None
+        finally:
+            if file_fd is not None:
+                try:
+                    os.close(file_fd)
+                except OSError:
+                    pass
+            if dir_fd is not None:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+
+    # Windows / platforms without dir_fd+O_NOFOLLOW: reject symlinks at every segment and verify containment.
+    cur = mount_root
+    try:
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink() or not cur.is_dir():
+                return None
+        target = cur / filename
+        if target.is_symlink():
+            return None
+        resolved = target.resolve(strict=True)
+        if mount_root not in resolved.parents:
+            return None
+        st = os.lstat(str(target))
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with open(target, 'rb') as stream:
+            raw = stream.read(max_bytes + 1)
+        return raw if len(raw) <= max_bytes else None
+    except OSError:
+        return None
+
+
 def load_asset(full):
     """Return {etag, raw, gzip} for a file, re-reading only when mtime/size changed."""
     st = full.stat()
     key = str(full)
     with _asset_lock:
         hit = _asset_cache.get(key)
-        if hit and hit['mtime_ns'] == st.st_mtime_ns and hit['size'] == st.st_size:
+        if hit and hit['mtime_ns'] == st.st_mtime_ns and hit['size'] == st.st_size and hit.get('ino') == st.st_ino:
             return hit
-    raw = full.read_bytes()
-    entry = {'mtime_ns': st.st_mtime_ns, 'size': st.st_size,
+    with open(full, 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        raw = stream.read()
+    entry = {'mtime_ns': st.st_mtime_ns, 'size': st.st_size, 'ino': st.st_ino,
              'etag': '"' + hashlib.sha256(raw).hexdigest()[:32] + '"', 'raw': raw, 'gzip': None}
     with _asset_lock:
         _asset_cache[key] = entry
@@ -100,11 +202,14 @@ def accepts_gzip(header):
     explicit = wildcard = None
     for part in header.split(','):
         token, *params = part.strip().lower().split(';')
+        token = token.strip()
         if token not in ('gzip', '*'): continue
         q = next((p.strip() for p in params if p.strip().startswith('q=')), None)
         try:
             value = 1 if q is None else float(q[2:] or 0)
         except ValueError:
+            continue
+        if not math.isfinite(value) or value < 0:
             continue
         if token == 'gzip': explicit = value
         elif wildcard is None: wildcard = value
@@ -133,7 +238,9 @@ class Console:
         self.audit_file = agent.state_file.parent / 'panel-events.json'
         self.events = []
         try:
-            self.events = json.loads(self.audit_file.read_text())[-100:]
+            loaded = json.loads(self.audit_file.read_text(encoding='utf-8'))
+            if isinstance(loaded, list):
+                self.events = loaded[-100:]
         except (OSError, ValueError):
             pass
         self.event_lock = threading.Lock()
@@ -144,6 +251,9 @@ class Console:
         self._bridge_lock = threading.Lock()
         self._http_pools = {}
         self._http_pool_lock = threading.Lock()
+        self._pool_epoch = 0
+        self._pool_addr_gen = {}
+        self._pool_closed = False
 
     def audit(self, action, target, ok):
         with self.event_lock:
@@ -167,68 +277,115 @@ class Console:
         return next((t for t in self.agent.targets if t['name'] == name), None)
 
     def close(self):
-        self._close_pool(None)
+        self._close_pool(None, close_forever=True)
 
     def __del__(self):
         try:
-            self._close_pool(None)
+            self._close_pool(None, close_forever=True)
         except Exception:
             pass
 
-    def _close_pool(self, addr=None):
+    @staticmethod
+    def _close_conn(conn):
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _is_conn_alive(conn):
+        sock = getattr(conn, 'sock', None)
+        if sock is None:
+            return False
+        try:
+            if hasattr(select, 'poll'):
+                poller = select.poll()
+                poller.register(sock, select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL)
+                return not poller.poll(0)
+            readable, _, exceptional = select.select([sock], [], [sock], 0)
+            return not readable and not exceptional
+        except (OSError, ValueError):
+            return False
+
+    def _close_pool(self, addr=None, close_forever=False):
         with self._http_pool_lock:
+            if close_forever:
+                self._pool_closed = True
             if addr is None:
+                self._pool_epoch += 1
+                self._pool_addr_gen.clear()
                 buckets = list(self._http_pools.values())
                 self._http_pools.clear()
             else:
+                self._pool_addr_gen[addr] = self._pool_addr_gen.get(addr, 0) + 1
+                if len(self._pool_addr_gen) > 256:
+                    self._pool_epoch += 1
+                    self._pool_addr_gen.clear()
                 bucket = self._http_pools.pop(addr, None)
                 buckets = [bucket] if bucket else []
         for bucket in buckets:
             for conn, _ in bucket:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                self._close_conn(conn)
 
-    def _borrow_conn(self, host, port):
+    def _borrow_conn(self, host, port, fresh=False):
         addr = (host, port)
         now = time.monotonic()
         stale = []
         picked = None
         with self._http_pool_lock:
-            bucket = self._http_pools.get(addr)
-            while bucket:
-                conn, used_at = bucket.pop()
-                if now - used_at < _HTTP_POOL_IDLE_TTL and conn.sock is not None:
-                    picked = conn
-                    break
-                stale.append(conn)
-            if bucket is not None and not bucket:
-                self._http_pools.pop(addr, None)
+            pool_epoch = self._pool_epoch
+            addr_gen = self._pool_addr_gen.get(addr, 0)
+            if not fresh and not self._pool_closed:
+                bucket = self._http_pools.get(addr)
+                while bucket:
+                    conn, used_at = bucket.pop()
+                    if now - used_at < _HTTP_POOL_IDLE_TTL and self._is_conn_alive(conn):
+                        picked = conn
+                        break
+                    stale.append(conn)
+                if bucket is not None and not bucket:
+                    self._http_pools.pop(addr, None)
         for conn in stale:
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._close_conn(conn)
         if picked is not None:
-            return picked, True
-        return http.client.HTTPConnection(host, port, timeout=55), False
+            return picked, True, pool_epoch, addr_gen
+        return http.client.HTTPConnection(host, port, timeout=_BRIDGE_HTTP_TIMEOUT), False, pool_epoch, addr_gen
 
-    def _return_conn(self, host, port, conn):
+    def _return_conn(self, host, port, conn, pool_epoch=None, addr_gen=None):
         addr = (host, port)
         now = time.monotonic()
-        discard = False
+        if getattr(conn, 'sock', None) is None:
+            self._close_conn(conn)
+            return
+        to_close = []
         with self._http_pool_lock:
-            bucket = self._http_pools.setdefault(addr, [])
-            if len(bucket) < _HTTP_POOL_MAX_PER_ENDPOINT:
-                bucket.append((conn, now))
+            invalidated = (
+                self._pool_closed
+                or (pool_epoch is not None and pool_epoch != self._pool_epoch)
+                or (addr_gen is not None and addr_gen != self._pool_addr_gen.get(addr, 0))
+            )
+            if invalidated:
+                to_close.append(conn)
             else:
-                discard = True
-        if discard:
-            try:
-                conn.close()
-            except OSError:
-                pass
+                bucket = self._http_pools.get(addr)
+                alive = []
+                if bucket:
+                    for existing, used_at in bucket:
+                        if now - used_at < _HTTP_POOL_IDLE_TTL and getattr(existing, 'sock', None) is not None:
+                            alive.append((existing, used_at))
+                        else:
+                            to_close.append(existing)
+                if len(alive) < _HTTP_POOL_MAX_PER_ENDPOINT:
+                    alive.append((conn, now))
+                    self._http_pools[addr] = alive
+                else:
+                    if alive:
+                        self._http_pools[addr] = alive
+                    else:
+                        self._http_pools.pop(addr, None)
+                    to_close.append(conn)
+        for item in to_close:
+            self._close_conn(item)
 
     def evict_bridge_cache(self, name=None):
         addr = None
@@ -269,7 +426,7 @@ class Console:
             cid = self.agent.compose(target, 'ps', '-q', 'bridge').strip()
         except Exception:
             raise ValueError('Bridge container is unavailable') from None
-        if not cid or '\n' in cid:
+        if not re.fullmatch(r'[0-9a-f]{12,64}', cid):
             raise ValueError('Bridge container is not running')
         try:
             inspect_raw = self.agent.run(['docker', 'inspect', '--format', '{{json .}}', cid])
@@ -293,13 +450,14 @@ class Console:
             if isinstance(mnt, dict) and mnt.get('Destination') == '/data' and mnt.get('Source'):
                 mount_src = Path(mnt['Source'])
                 break
-        host_cfg_dir = None
-        if mount_src is not None:
+        mount_rel_parts = None
+        if mount_src is not None and isinstance(mirasim_config, str):
             try:
                 rel = PurePosixPath(mirasim_config).parent.relative_to(PurePosixPath('/data'))
-                host_cfg_dir = mount_src.joinpath(*rel.parts) if rel.parts else mount_src
+                if all(part not in ('..', '.', '') for part in rel.parts):
+                    mount_rel_parts = rel.parts
             except ValueError:
-                host_cfg_dir = None
+                mount_rel_parts = None
 
         port = None
         if env.get('MIRASIM_LISTEN_PORT'):
@@ -309,14 +467,16 @@ class Console:
                     port = parsed_port
             except ValueError:
                 port = None
-        if port is None and host_cfg_dir is not None:
-            try:
-                cfg_data = json.loads((host_cfg_dir / 'config.json').read_text(encoding='utf-8'))
-                cfg_port = (cfg_data.get('listen') or {}).get('port')
-                if isinstance(cfg_port, int) and 1 <= cfg_port <= 65535:
-                    port = cfg_port
-            except (OSError, ValueError, AttributeError):
-                pass
+        if port is None and mount_src is not None and mount_rel_parts is not None:
+            raw_cfg = _read_mounted_regular_file(mount_src, mount_rel_parts, 'config.json', max_bytes=262144)
+            if raw_cfg is not None:
+                try:
+                    cfg_data = json.loads(raw_cfg.decode('utf-8'))
+                    cfg_port = (cfg_data.get('listen') or {}).get('port') if isinstance(cfg_data, dict) else None
+                    if type(cfg_port) is int and 1 <= cfg_port <= 65535:
+                        port = cfg_port
+                except (UnicodeDecodeError, ValueError, AttributeError):
+                    pass
         if port is None:
             port = 8787
 
@@ -333,8 +493,10 @@ class Console:
                 for binding in bindings:
                     if isinstance(binding, dict) and binding.get('HostIp') == '127.0.0.1' and binding.get('HostPort'):
                         try:
-                            published = ('127.0.0.1', int(binding['HostPort']))
-                            break
+                            hp = int(binding['HostPort'])
+                            if 1 <= hp <= 65535:
+                                published = ('127.0.0.1', hp)
+                                break
                         except ValueError:
                             pass
             if published:
@@ -358,13 +520,15 @@ class Console:
                     raise ValueError('Bridge container network address unavailable')
 
         panel_key = None
-        if host_cfg_dir is not None:
-            try:
-                candidate = (host_cfg_dir / '.panel-key').read_text(encoding='utf-8').strip()
-                if candidate:
-                    panel_key = candidate
-            except OSError:
-                pass
+        if mount_src is not None and mount_rel_parts is not None:
+            raw_key = _read_mounted_regular_file(mount_src, mount_rel_parts, '.panel-key', max_bytes=256)
+            if raw_key is not None:
+                try:
+                    candidate = raw_key.decode('utf-8').strip()
+                    if _PANEL_KEY_RE.fullmatch(candidate):
+                        panel_key = candidate
+                except UnicodeDecodeError:
+                    pass
         if not panel_key:
             node_script = (
                 "const fs=require('fs'),p=require('path'),c=require('crypto');"
@@ -375,12 +539,33 @@ class Console:
                 "console.log(fs.readFileSync(k,'utf8').trim())"
             )
             try:
-                panel_key = self.agent.compose(target, 'exec', '-T', 'bridge', 'node', '-e', node_script, timeout=15).strip()
+                candidate = self.agent.compose(target, 'exec', '-T', 'bridge', 'node', '-e', node_script, timeout=15).strip()
             except Exception:
                 raise ValueError('Bridge panel key unavailable') from None
+            if _PANEL_KEY_RE.fullmatch(candidate):
+                panel_key = candidate
         if not panel_key:
             raise ValueError('Bridge panel key unavailable')
         return {'host': host, 'port': port, 'panel_key': panel_key, 'ops': None, 'read_ops': None, 'ops_probed': False}
+
+    @staticmethod
+    def _read_bridge_response(res, limit=MAX_BRIDGE_RESPONSE_BYTES):
+        if res.length is not None and res.length > limit:
+            raise ValueError('Bridge response too large')
+        chunks = []
+        total = 0
+        while True:
+            chunk = res.read(min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise ValueError('Bridge response too large')
+        raw = b''.join(chunks)
+        if not res.isclosed() or (res.length is not None and res.length > 0):
+            raise http.client.IncompleteRead(raw, res.length)
+        return raw
 
     def _post_bridge(self, endpoint, operation, data):
         body = json.dumps(data).encode('utf-8')
@@ -392,15 +577,13 @@ class Console:
             'Connection': 'keep-alive',
         }
         for attempt in range(2):
-            conn, reused = self._borrow_conn(host, port)
+            conn, reused, pool_epoch, addr_gen = self._borrow_conn(host, port, fresh=attempt > 0)
             keep = False
             try:
                 conn.request('POST', '/__panel/' + operation, body=body, headers=headers)
                 res = conn.getresponse()
-                raw = res.read(MAX_BRIDGE_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_BRIDGE_RESPONSE_BYTES:
-                    raise ValueError('Bridge response too large')
-                keep = not res.will_close
+                raw = self._read_bridge_response(res)
+                keep = (not res.will_close) and res.isclosed() and (getattr(conn, 'sock', None) is not None)
                 return res.status, raw
             except _REUSED_CONN_ERRORS:
                 keep = False
@@ -409,12 +592,9 @@ class Console:
                 raise
             finally:
                 if keep:
-                    self._return_conn(host, port, conn)
+                    self._return_conn(host, port, conn, pool_epoch=pool_epoch, addr_gen=addr_gen)
                 else:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+                    self._close_conn(conn)
 
     def _fetch_ops(self, endpoint):
         status, raw = self._post_bridge(endpoint, '_ops', {})
@@ -441,7 +621,10 @@ class Console:
         for attempt in range(2):
             endpoint = self._get_or_resolve_endpoint(target)
             try:
-                if not endpoint.get('ops_probed'):
+                with self._bridge_lock:
+                    ops_probed = endpoint.get('ops_probed')
+                    ops = endpoint.get('ops')
+                if not ops_probed:
                     ops, read_ops = self._fetch_ops(endpoint)
                     with self._bridge_lock:
                         cached = self._bridge_cache.get(name)
@@ -449,7 +632,7 @@ class Console:
                             cached['ops'] = ops
                             cached['read_ops'] = read_ops
                             cached['ops_probed'] = True
-                if endpoint.get('ops') is not None and operation not in endpoint['ops'] and operation not in HOST_INTERNAL_OPS:
+                if ops is not None and operation not in ops and operation not in HOST_INTERNAL_OPS:
                     raise ValueError('Unknown operation')
                 status, raw = self._post_bridge(endpoint, operation, payload)
             except _BridgeAuthError:
@@ -457,7 +640,7 @@ class Console:
                 if attempt == 0:
                     continue
                 raise ValueError('Bridge panel key rejected') from None
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 self.evict_bridge_cache(name)
                 raise ValueError('Bridge request failed; check login code, account status or upgrade the bridge') from None
             except (OSError, http.client.HTTPException):
@@ -495,26 +678,45 @@ class Console:
             raise ValueError('Unsupported network topology')
         return resolved, network
 
-    def login_options(self, data):
-        import re
+    def login_options(self, data, allow_renew=False):
         profile = data.get('profile', '')
-        if not isinstance(profile, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,39}', profile) or profile == 'main':
+        renew = data.get('renew')
+        if renew is not None and type(renew) is not bool:
+            raise ValueError('Invalid renew flag')
+        if renew is True:
+            if not allow_renew:
+                raise ValueError('Renew is only supported for login/start')
+            if not isinstance(profile, str) or (profile != 'main' and not _PROFILE_RE.fullmatch(profile)):
+                raise ValueError('Invalid profile name')
+            stripped = {k: v for k, v in data.items() if k not in ('port', 'public_base_url', 'account_name', 'group_id', 'hosted')}
+            return {**stripped, 'profile': profile, 'renew': True}
+        if not isinstance(profile, str) or not _PROFILE_RE.fullmatch(profile) or profile == 'main':
             raise ValueError('Invalid profile name')
         if self.target(profile):
             raise ValueError('Profile target already exists')
-        if data.get('hosted') is True:
+        hosted = data.get('hosted')
+        if hosted is not None and type(hosted) is not bool:
+            raise ValueError('Invalid hosted flag')
+        clean = {k: v for k, v in data.items() if k != 'renew'}
+        if hosted is True:
             # Hosted in the main bridge process: same base_url, told apart by its own secret.
-            return {**{k: v for k, v in data.items() if k not in ('port', 'public_base_url')}, 'profile': profile, 'hosted': True}
+            return {**{k: v for k, v in clean.items() if k not in ('port', 'public_base_url')}, 'profile': profile, 'hosted': True}
         _, network = self.topology()
-        port = 8787 if network else data.get('port')
+        port = 8787 if network else clean.get('port')
         if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError('Choose an unused host port from 1024 to 65535')
         host = 'mirasim-' + profile if network else '127.0.0.1'
-        return {**data, 'profile': profile, 'port': port, 'public_base_url': f'http://{host}:{port}'}
+        return {**clean, 'profile': profile, 'hosted': False, 'port': port, 'public_base_url': f'http://{host}:{port}'}
 
     def attach(self, profile):
+        if not isinstance(profile, str) or not _PROFILE_RE.fullmatch(profile) or profile == 'main':
+            raise ValueError('Invalid profile name')
+        if not self.agent.cfg.get('_config_file'):
+            raise ValueError('Host config file is required')
         # Profile must be a saved credential/config, not data supplied by a browser.
         info = self.bridge(self.target('main'), 'profile/info', {'profile': profile})
+        if not isinstance(info, dict) or 'port' not in info or 'public_base_url' not in info:
+            raise ValueError('Invalid profile metadata')
         if self.target(profile):
             raise ValueError('Profile already managed; use Start')
         expected = self.login_options({'profile': profile, 'port': info['port']})
@@ -541,16 +743,28 @@ class Console:
             config['networks'] = {'upstream': {'external': True, 'name': network}, 'egress': {}}
         else:
             service['network_mode'] = 'host'
-            import socket
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', info['port']))
+            try:
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', info['port']))
+            except OSError:
+                raise ValueError('Host port is already in use') from None
+        created_file = False
         if file.exists():
-            if json.loads(file.read_text()) != config:
+            if json.loads(file.read_text(encoding='utf-8')) != config:
                 raise ValueError('Generated Compose filename already exists with different content')
         else:
             self.persist(file, config)
+            created_file = True
         target = {'name': profile, 'compose_file': name}
-        self.agent.compose(target, 'config', '--quiet')
+        try:
+            self.agent.compose(target, 'config', '--quiet')
+        except Exception:
+            if created_file:
+                try:
+                    file.unlink()
+                except OSError:
+                    pass
+            raise
         next_cfg = {**self.agent.cfg, 'targets': [*self.agent.targets, target]}
         self.persist(Path(self.agent.cfg['_config_file']), {k: v for k, v in next_cfg.items() if not k.startswith('_')})
         self.agent.cfg.update(next_cfg)
@@ -568,7 +782,8 @@ class Console:
         if op == 'deployment':
             return self.agent.status()
         if op == 'events':
-            return self.events[-50:]
+            with self.event_lock:
+                return list(self.events[-50:])
         if op == 'release/check':
             try:
                 if type(data.get('force', False)) is not bool:
@@ -585,7 +800,7 @@ class Console:
                 with self.release_lock:
                     url = self.agent.latest_manifest_url()
                     file = Path(self.agent.cfg['_config_file'])
-                    stored = json.loads(file.read_text())
+                    stored = json.loads(file.read_text(encoding='utf-8'))
                     if stored.get('manifest_url') != self.agent.cfg['manifest_url']:
                         raise ValueError('Release source changed on disk; restart the host service first')
                     self.persist(file, {**stored, 'manifest_url': url})
@@ -605,7 +820,9 @@ class Console:
         if op not in ('start', 'stop', 'attach'):
             if op in HOST_INTERNAL_OPS or not OP_RE.fullmatch(op) or '..' in op or '//' in op or op.endswith('/'):
                 raise ValueError('Unknown operation')
-            if op in ('login/start', 'login/complete', 'login/status', 'login/cancel', 'account/import', 'profiles') and name != 'main':
+            if op in ('account/import', 'profiles') and name != 'main':
+                raise ValueError('Add profiles through the main account')
+            if op == 'login/start' and data.get('renew') is not True and name != 'main':
                 raise ValueError('Add profiles through the main account')
             target = self.target(name)
             if target is None:
@@ -641,13 +858,16 @@ class Console:
                 result = {'completed': True}
             else:
                 if op in ('login/start', 'account/import'):
-                    data = self.login_options(data)
+                    data = self.login_options(data, allow_renew=op == 'login/start')
                 result = self.bridge(self.target(name), op, data)
             if not readonly or op in {'account/access', 'account/check'}:
                 self.audit(op, name, True)
             return result
         except Exception:
-            self.audit(op, name, False)
+            try:
+                self.audit(op, name, False)
+            except OSError:
+                pass
             raise
         finally:
             if acquired:
@@ -656,10 +876,7 @@ class Console:
 
 def handler(agent, token, fallback, persist, bridge_call=None):
     panel = agent.cfg['panel']
-    origin = panel['origin']
-    parsed = urlsplit(origin)
-    if parsed.scheme != 'https' or not parsed.netloc or parsed.path or parsed.query or parsed.fragment or parsed.username:
-        raise ValueError('Panel origin must be an HTTPS origin without a path')
+    origin = _validate_https_origin(panel.get('origin'))
     console = Console(agent, persist, bridge_call=bridge_call)
     failures, auth_lock = [], threading.Lock()
 
@@ -671,7 +888,7 @@ def handler(agent, token, fallback, persist, bridge_call=None):
             route = '/panel' if self.path == '/' else self.path
             if route not in ASSETS:
                 # Unknown panel paths are ours to answer: never hand them to the deployment API.
-                if route.startswith('/panel/'):
+                if route.startswith('/panel/') or route.startswith('/panel?'):
                     return self.not_found()
                 return super().do_GET()
             file, mime = ASSETS[route]
@@ -730,46 +947,77 @@ def handler(agent, token, fallback, persist, bridge_call=None):
             self.end_headers()
 
         def warn_missing(self, file):
-            if file in _missing_reported: return
-            _missing_reported.add(file)
+            with _asset_lock:
+                if file in _missing_reported:
+                    return
+                _missing_reported.add(file)
             print(f'[panel] WARN missing web asset: {file}', file=sys.stderr)
 
         def do_POST(self):
             if self.path != '/panel/api':
                 return super().do_POST()
-            if self.headers.get('Origin') != origin or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+            origins = self.headers.get_all('Origin', [])
+            content_types = self.headers.get_all('Content-Type', [])
+            if (origins != [origin]
+                    or len(content_types) != 1
+                    or content_types[0].split(';', 1)[0].strip().lower() != 'application/json'):
                 self.discard_body()
                 return self.panel_reply(403, {'error': 'Origin or content type rejected'})
+            auth_error = None
             with auth_lock:
-                failures[:] = [t for t in failures if time.monotonic() - t < 60]
+                now = time.monotonic()
+                failures[:] = [t for t in failures if now - t < 60]
                 if len(failures) >= 20:
-                    self.discard_body()
-                    return self.panel_reply(429, {'error': 'Too many login attempts; wait one minute'})
-                key = self.headers.get('X-Panel-Key', '')
-                if len(self.headers.get_all('X-Panel-Key', [])) != 1 or not hmac.compare_digest(key.encode(), token.encode()):
-                    failures.append(time.monotonic())
-                    self.discard_body()
-                    return self.panel_reply(401, {'error': 'Invalid panel key'})
+                    auth_error = (429, 'Too many login attempts; wait one minute')
+                else:
+                    keys = self.headers.get_all('X-Panel-Key', [])
+                    if len(keys) != 1 or not hmac.compare_digest(keys[0].encode('utf-8'), token.encode('utf-8')):
+                        failures.append(now)
+                        auth_error = (401, 'Invalid panel key')
+            if auth_error is not None:
+                self.discard_body()
+                return self.panel_reply(auth_error[0], {'error': auth_error[1]})
+            body_read = False
             try:
                 lengths = self.headers.get_all('Content-Length', [])
-                size = int(lengths[0]) if len(lengths) == 1 else -1
-                if self.headers.get('Transfer-Encoding') or not 0 <= size <= 160000:
+                if self.headers.get_all('Transfer-Encoding', []) or len(lengths) != 1:
+                    raise ValueError('Invalid request size')
+                cl_str = lengths[0].strip()
+                if not cl_str.isascii() or not cl_str.isdigit():
+                    raise ValueError('Invalid request size')
+                size = int(cl_str)
+                if not 0 <= size <= 160000:
                     raise ValueError('Invalid request size')
                 raw = self.rfile.read(size)
                 if len(raw) != size:
                     raise ValueError('Incomplete request')
-                data = json.loads(raw)
+                body_read = True
+                try:
+                    data = json.loads(raw.decode('utf-8'))
+                except (UnicodeDecodeError, ValueError):
+                    raise ValueError('Invalid JSON request') from None
                 if not isinstance(data, dict) or set(data) - {'operation', 'target', 'data'}:
                     raise ValueError('Invalid request fields')
                 self.panel_reply(200, console.call(data))
             except Exception as err:
+                if not body_read:
+                    self.discard_body()
                 # Bridge operations return deliberately short public errors. Do
                 # not hide useful validation feedback (for example an invalid
                 # profile name), but never reflect paths, tokens or subprocess
                 # output from the host into the browser.
-                message = str(err).strip()
-                blocked = ('token', 'secret', 'authorization', '/data', '\\', '/etc/', 'setting.json')
-                if not message or len(message) > 240 or any(part in message.lower() for part in blocked):
-                    message = '操作未完成：检查验证码/参数、账号是否运行，或稍后重试。升级时请等待完成。'
+                fallback_msg = '操作未完成：检查验证码/参数、账号是否运行，或稍后重试。升级时请等待完成。'
+                if isinstance(err, ValueError):
+                    message = str(err).strip()
+                    blocked = ('token', 'secret', 'authorization', 'bearer', 'api_key', 'x-api-key',
+                               'x-panel-key', '.panel-key', 'panel.key', 'api.key', 'private key',
+                               '-----begin', 'password', 'cookie', 'hmac', '/data', '\\', '/etc/',
+                               '/opt/', '/var/', '/home/', '/root/', '/proc/', 'setting.json',
+                               'config.json', '\n', '\r')
+                    if not message or len(message) > 240 or any(part in message.lower() for part in blocked):
+                        message = fallback_msg
+                else:
+                    message = fallback_msg
                 self.panel_reply(400, {'error': message})
+    Handler.console = console
     return Handler

@@ -70,3 +70,24 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertIn('mirasim_check=', seen[0].full_url)
         self.assertEqual(seen[1].full_url, custom)
         self.assertIn('no-cache', seen[0].get_header('Cache-control'))
+
+    def test_https_url_and_release_source_reject_at_netloc_bad_port_and_dot_repo(self):
+        for bad in [
+            'https://@example.test/deploy.json',
+            'https://:pass@example.test/deploy.json',
+            'https://:443/deploy.json',
+            'https://example.test:99999/deploy.json',
+            'https://example.test:abc/deploy.json',
+            'https://example.test/deploy\n.json',
+            None,
+        ]:
+            with self.assertRaises(ValueError):
+                m.https_url(bad)
+        self.assertEqual(
+            m.release_source('https://github.com/../../releases/latest/download/deploy.json'),
+            {'kind': 'custom'},
+        )
+        self.assertEqual(
+            m.release_source('https://github.com/owner/../releases/latest/download/deploy.json'),
+            {'kind': 'custom'},
+        )

@@ -1,8 +1,10 @@
+import http.client
 import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -365,7 +367,7 @@ class PanelHostTests(unittest.TestCase):
                 if self.headers.get('X-Panel-Key') != panel_key:
                     self.send_response(403); self.end_headers()
                     return self.wfile.write(b'{"error":"forbidden"}')
-                op = self.path.removeprefix('/__panel/')
+                op = self.path[len('/__panel/'):] if self.path.startswith('/__panel/') else self.path
                 seen.append((op, payload))
                 if op == '_ops':
                     out = {'ok': True, 'operations': ['summary', 'status', 'settings'], 'read_operations': ['summary', 'status']}
@@ -813,3 +815,393 @@ class PanelHostTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_mounted_path_traversal_symlink_and_invalid_panel_key_rejected(self):
+        outside = self.fixture.root / 'host_etc'
+        outside.mkdir()
+        host_secret = 'f' * 64
+        (outside / '.panel-key').write_text(host_secret + '\n', encoding='utf-8')
+        (outside / 'config.json').write_text(json.dumps({'listen': {'port': 9999}}), encoding='utf-8')
+
+        data_dir = self.fixture.root / 'safe_mount'
+        data_dir.mkdir()
+        exec_key = '5' * 64
+        exec_output = [exec_key]
+        inspect_payload = {}
+
+        def fake_run(args, timeout=180):
+            self.fixture.calls.append(args)
+            if args[:2] == ['docker', 'compose'] and args[-3:] == ['ps', '-q', 'bridge']:
+                return 'c' * 64
+            if args[:2] == ['docker', 'inspect']:
+                return json.dumps(inspect_payload)
+            if args[:2] == ['docker', 'compose'] and 'exec' in args:
+                return exec_output[0]
+            return ''
+
+        self.agent.run = fake_run
+        console = p.Console(self.agent, m.atomic_json)
+
+        # 1. Traversal via MIRASIM_CONFIG=/data/../host_etc/config.json must never read outside /data.
+        inspect_payload = {
+            'State': {'Running': True},
+            'Config': {'Env': ['MIRASIM_CONFIG=/data/../host_etc/config.json']},
+            'Mounts': [{'Destination': '/data', 'Source': str(data_dir)}],
+            'HostConfig': {'NetworkMode': 'host'},
+            'NetworkSettings': {},
+        }
+        ep = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.assertEqual(ep['port'], 8787, 'traversal config.json must not be read')
+        self.assertEqual(ep['panel_key'], exec_key, 'traversal .panel-key must fall back to docker exec')
+        self.assertNotEqual(ep['panel_key'], host_secret)
+
+        # 2. Malformed mounted .panel-key (header injection / non-hex) is ignored in favor of exec,
+        # and malformed exec output is rejected outright.
+        (data_dir / '.panel-key').write_text('not-a-valid-hex-key\r\nX-Injected: 1\n', encoding='utf-8')
+        inspect_payload['Config']['Env'] = ['MIRASIM_CONFIG=/data/config.json']
+        ep2 = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        self.assertEqual(ep2['panel_key'], exec_key)
+
+        exec_output[0] = 'bad-exec-key'
+        with self.assertRaisesRegex(ValueError, 'panel key unavailable'):
+            console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+        exec_output[0] = exec_key
+
+        # 3. Symlinked .panel-key inside /data must never be followed (both real symlink if OS allows
+        # and deterministic symlink-flag check).
+        (data_dir / '.panel-key').write_text(host_secret + '\n', encoding='utf-8')
+        with patch.object(Path, 'is_symlink', return_value=True):
+            if not (hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd):
+                self.assertIsNone(p._read_mounted_regular_file(data_dir, (), '.panel-key', max_bytes=256))
+        try:
+            (data_dir / '.panel-key').unlink()
+            os.symlink(str(outside / '.panel-key'), str(data_dir / '.panel-key'))
+        except OSError:
+            pass
+        else:
+            self.assertIsNone(p._read_mounted_regular_file(data_dir, (), '.panel-key', max_bytes=256))
+            ep3 = console.resolve_bridge_endpoint({'name': 'main', 'compose_file': 'compose.yaml'})
+            self.assertEqual(ep3['panel_key'], exec_key)
+            self.assertNotEqual(ep3['panel_key'], host_secret)
+
+    def test_bridge_pool_partial_read_eviction_close_and_timeout_no_retry(self):
+        # 1. Partial read (Content-Length > actual bytes before EOF) must raise IncompleteRead
+        # and never poison the keep-alive pool.
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(('127.0.0.1', 0))
+        srv_sock.listen(4)
+        port = srv_sock.getsockname()[1]
+
+        def serve_truncated():
+            try:
+                conn, _ = srv_sock.accept()
+                try:
+                    conn.settimeout(2)
+                    buf = b''
+                    while b'\r\n\r\n' not in buf:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        buf += part
+                    head, _, rest = buf.partition(b'\r\n\r\n')
+                    cl = 0
+                    for line in head.decode('iso-8859-1').splitlines()[1:]:
+                        if line.lower().startswith('content-length:'):
+                            cl = int(line.split(':', 1)[1].strip())
+                    while len(rest) < cl:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        rest += part
+                    conn.sendall(
+                        b'HTTP/1.1 200 OK\r\n'
+                        b'Content-Type: application/json\r\n'
+                        b'Content-Length: 50\r\n'
+                        b'Connection: keep-alive\r\n\r\n'
+                        b'{"ok": true}'
+                    )
+                    conn.shutdown(socket.SHUT_WR)
+                    time.sleep(0.05)
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=serve_truncated, daemon=True)
+        t.start()
+        console = p.Console(self.agent, m.atomic_json)
+        try:
+            ep = {'host': '127.0.0.1', 'port': port, 'panel_key': '7' * 64,
+                  'ops': {'summary'}, 'read_ops': {'summary'}, 'ops_probed': True}
+            with self.assertRaises(http.client.IncompleteRead):
+                console._post_bridge(ep, 'summary', {})
+            self.assertEqual(console._http_pools, {}, 'truncated socket must never be returned to pool')
+        finally:
+            srv_sock.close()
+            t.join(2)
+
+        # 2. In-flight connection returned after eviction or console.close() is discarded, not pooled.
+        class DummyConn:
+            def __init__(self):
+                self.sock = object()
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        addr = ('127.0.0.1', 19999)
+        c_inflight = DummyConn()
+        _, _, ep_epoch, ep_gen = console._borrow_conn(*addr, fresh=True)
+        console._close_pool(addr)
+        console._return_conn(addr[0], addr[1], c_inflight, pool_epoch=ep_epoch, addr_gen=ep_gen)
+        self.assertTrue(c_inflight.closed)
+        self.assertEqual(console._http_pools, {})
+
+        # 3. Expired idle sockets in a full bucket are purged so a fresh socket can be pooled.
+        expired = [DummyConn() for _ in range(p._HTTP_POOL_MAX_PER_ENDPOINT)]
+        old_ts = time.monotonic() - (p._HTTP_POOL_IDLE_TTL + 10)
+        with console._http_pool_lock:
+            console._http_pools[addr] = [(c, old_ts) for c in expired]
+            cur_epoch = console._pool_epoch
+            cur_gen = console._pool_addr_gen.get(addr, 0)
+        fresh_conn = DummyConn()
+        console._return_conn(addr[0], addr[1], fresh_conn, pool_epoch=cur_epoch, addr_gen=cur_gen)
+        self.assertTrue(all(c.closed for c in expired))
+        self.assertFalse(fresh_conn.closed)
+        self.assertEqual(len(console._http_pools[addr]), 1)
+
+        # 4. After close(), returned connections are immediately closed and never pooled.
+        console.close()
+        self.assertTrue(fresh_conn.closed)
+        late = DummyConn()
+        console._return_conn(addr[0], addr[1], late, pool_epoch=cur_epoch, addr_gen=cur_gen)
+        self.assertTrue(late.closed)
+        self.assertEqual(console._http_pools, {})
+
+        # 5. socket.timeout (distinct from TimeoutError on Python 3.8-3.9) must NOT retry.
+        console2 = p.Console(self.agent, m.atomic_json)
+        ep_timeout = {'host': '127.0.0.1', 'port': 19998, 'panel_key': '7' * 64,
+                      'ops': {'summary'}, 'read_ops': {'summary'}, 'ops_probed': True}
+        console2._get_or_resolve_endpoint = lambda _: ep_timeout
+        post_calls = []
+
+        def fake_timeout(*_args, **_kwargs):
+            post_calls.append(1)
+            raise socket.timeout('timed out')
+
+        console2._post_bridge = fake_timeout
+        with self.assertRaisesRegex(ValueError, 'Bridge request failed'):
+            console2.bridge(console2.target('main'), 'summary', {})
+        self.assertEqual(len(post_calls), 1, 'timed-out bridge request must not be retried')
+
+    def test_bridge_pool_recovers_when_all_pooled_sockets_are_server_closed(self):
+        accepted = []
+
+        class KAHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                self.rfile.read(length)
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Connection', 'keep-alive')
+                self.end_headers()
+                self.wfile.write(body)
+
+        class TrackServer(ThreadingHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(sock)
+                return sock, addr
+
+        server = TrackServer(('127.0.0.1', 0), KAHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        console = p.Console(self.agent, m.atomic_json)
+        try:
+            ep = {'host': '127.0.0.1', 'port': server.server_port, 'panel_key': '7' * 64,
+                  'ops': {'summary'}, 'read_ops': {'summary'}, 'ops_probed': True}
+            console._bridge_cache['main'] = ep
+            # Seed 3 live sockets into the pool by borrowing fresh connections.
+            conns = []
+            for _ in range(3):
+                c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                c.request('POST', '/__panel/summary', b'{}', {'Content-Type': 'application/json', 'Content-Length': '2', 'Connection': 'keep-alive'})
+                r = c.getresponse(); r.read()
+                conns.append(c)
+            for c in conns:
+                console._return_conn('127.0.0.1', server.server_port, c)
+            self.assertEqual(len(console._http_pools[('127.0.0.1', server.server_port)]), 3)
+
+            # Server closes ALL pooled idle sockets.
+            for sock in list(accepted):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+            # Next _post_bridge must discard all 3 dead sockets and succeed without failing.
+            status, raw = console._post_bridge(ep, 'summary', {})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw), {'ok': True})
+        finally:
+            console.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+    def test_host_reauth_renew_login_lifecycle_main_hosted_and_non_main_target(self):
+        self.agent.targets = [
+            {'name': 'main', 'compose_file': 'compose.yaml'},
+            {'name': 'second', 'compose_file': 'compose.profile.yaml', 'env_file': '.env.second'},
+        ]
+        calls = []
+        console = p.Console(self.agent, m.atomic_json, bridge_call=lambda target, op, data: calls.append((target['name'], op, data)) or {'ok': True})
+
+        # 1. Renew on main strips caller-supplied topology fields and succeeds.
+        console.call({'operation': 'login/start', 'target': 'main', 'data': {
+            'profile': 'main', 'provider': 'google', 'renew': True,
+            'port': 9999, 'public_base_url': 'https://evil.test', 'account_name': 'hack', 'group_id': 9, 'hosted': False,
+        }})
+        self.assertEqual(calls[-1], ('main', 'login/start', {'profile': 'main', 'provider': 'google', 'renew': True}))
+
+        # 2. Renew on existing profile name succeeds on main.
+        console.call({'operation': 'login/start', 'target': 'main', 'data': {'profile': 'second', 'provider': 'google', 'renew': True}})
+        self.assertEqual(calls[-1], ('main', 'login/start', {'profile': 'second', 'provider': 'google', 'renew': True}))
+
+        # 3. Full renew lifecycle works on non-main standalone container target.
+        console.call({'operation': 'login/start', 'target': 'second', 'data': {'profile': 'main', 'provider': 'google', 'renew': True}})
+        console.call({'operation': 'login/status', 'target': 'second', 'data': {'id': 'abc'}})
+        console.call({'operation': 'login/complete', 'target': 'second', 'data': {'id': 'abc', 'callback': 'https://cb'}})
+        console.call({'operation': 'login/cancel', 'target': 'second', 'data': {'id': 'abc'}})
+        self.assertEqual([c[:2] for c in calls[-4:]], [
+            ('second', 'login/start'), ('second', 'login/status'),
+            ('second', 'login/complete'), ('second', 'login/cancel'),
+        ])
+
+        # 4. Non-renew login/start on non-main target is still rejected, as are renew on account/import and non-bool flags.
+        with self.assertRaisesRegex(ValueError, 'main account'):
+            console.call({'operation': 'login/start', 'target': 'second', 'data': {'profile': 'third', 'hosted': True}})
+        with self.assertRaisesRegex(ValueError, 'Renew'):
+            console.call({'operation': 'account/import', 'target': 'main', 'data': {'profile': 'main', 'renew': True}})
+        with self.assertRaisesRegex(ValueError, 'Invalid hosted flag'):
+            console.call({'operation': 'login/start', 'target': 'main', 'data': {'profile': 'third', 'hosted': 'yes'}})
+        with self.assertRaisesRegex(ValueError, 'Invalid renew flag'):
+            console.call({'operation': 'login/start', 'target': 'main', 'data': {'profile': 'third', 'renew': 1}})
+
+    def test_http_strict_origin_headers_csp_gzip_and_error_redaction(self):
+        # 1. Invalid origins are rejected upfront by handler().
+        for bad_origin in [
+            'https://@panel.example', 'https://:pass@panel.example', 'https://:443',
+            'https://panel.example:99999', 'https://panel.example:abc', 'https://panel.example\n',
+            'http://panel.example', 'https://panel.example/path', None,
+        ]:
+            self.agent.cfg['panel'] = {'origin': bad_origin}
+            with self.assertRaises(ValueError):
+                p.handler(self.agent, 'a' * 64, m.handler(self.agent, 'b' * 64), m.atomic_json)
+        self.agent.cfg['panel'] = {'origin': 'https://panel.example'}
+
+        # 2. accepts_gzip handles whitespace around ';' and NaN q-values.
+        self.assertFalse(p.accepts_gzip('gzip ; q=0, *'))
+        self.assertTrue(p.accepts_gzip('gzip;q=nan, *'))
+        self.assertTrue(p.accepts_gzip('gzip ; q=0.5'))
+
+        def bridge_errors(target, op, data):
+            if op == 'summary':
+                raise OSError("[Errno 13] Permission denied: '/var/lib/mirasim-deploy/panel.key'")
+            if op == 'status':
+                raise ValueError('Bearer tok /opt/mirasim-deploy/config.json')
+            if op == 'models':
+                raise ValueError('line1\nline2')
+            return {'ok': True}
+
+        cls = p.handler(self.agent, 'a' * 64, m.handler(self.agent, 'b' * 64), m.atomic_json, bridge_call=bridge_errors)
+        server = ThreadingHTTPServer(('127.0.0.1', 0), cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 3. CSP includes form-action 'self' and /panel?x=1 returns 404 (not 401 deploy API).
+            c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            c.request('GET', '/panel')
+            r = c.getresponse(); r.read(); c.close()
+            self.assertEqual(r.status, 200)
+            self.assertIn("form-action 'self'", r.getheader('Content-Security-Policy') or '')
+
+            c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            c.request('GET', '/panel?x=1')
+            r = c.getresponse(); r.read(); c.close()
+            self.assertEqual(r.status, 404)
+
+            # 4. Duplicate Origin header is rejected with 403 via raw socket.
+            with socket.create_connection(('127.0.0.1', server.server_port), timeout=3) as s:
+                s.sendall(
+                    b'POST /panel/api HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1\r\n'
+                    b'Origin: https://panel.example\r\n'
+                    b'Origin: https://evil.test\r\n'
+                    b'Content-Type: application/json\r\n'
+                    b'X-Panel-Key: ' + b'a' * 64 + b'\r\n'
+                    b'Content-Length: 23\r\n'
+                    b'Connection: close\r\n\r\n'
+                    b'{"operation":"targets"}'
+                )
+                resp = s.recv(4096)
+            self.assertIn(b' 403 ', resp)
+
+            # 5. Case-insensitive Content-Type with charset works; underscore Content-Length is rejected.
+            c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            c.request('POST', '/panel/api', '{"operation":"targets"}', {
+                'Content-Type': 'Application/JSON ; charset=utf-8',
+                'Origin': 'https://panel.example',
+                'X-Panel-Key': 'a' * 64,
+            })
+            r = c.getresponse(); r.read(); c.close()
+            self.assertEqual(r.status, 200)
+
+            with socket.create_connection(('127.0.0.1', server.server_port), timeout=3) as s:
+                s.sendall(
+                    b'POST /panel/api HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1\r\n'
+                    b'Origin: https://panel.example\r\n'
+                    b'Content-Type: application/json\r\n'
+                    b'X-Panel-Key: ' + b'a' * 64 + b'\r\n'
+                    b'Content-Length: 1_0\r\n'
+                    b'Connection: close\r\n\r\n'
+                    b'0123456789'
+                )
+                resp = s.recv(4096)
+            self.assertIn(b' 400 ', resp)
+
+            # 6. OSError, sensitive ValueError, and multi-line ValueError are all redacted.
+            for op in ('summary', 'status', 'models'):
+                c = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+                c.request('POST', '/panel/api', json.dumps({'operation': op}), {
+                    'Content-Type': 'application/json',
+                    'Origin': 'https://panel.example',
+                    'X-Panel-Key': 'a' * 64,
+                })
+                r = c.getresponse()
+                body = json.loads(r.read())
+                c.close()
+                self.assertEqual(r.status, 400)
+                self.assertNotIn('/var/', body['error'])
+                self.assertNotIn('/opt/', body['error'])
+                self.assertNotIn('Bearer', body['error'])
+                self.assertNotIn('\n', body['error'])
+        finally:
+            cls.console.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(2)

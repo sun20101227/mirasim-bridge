@@ -7,6 +7,7 @@ import unittest
 import time
 import os
 import shutil
+import socket
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -632,6 +633,177 @@ class HostSelfUpdateTests(DeploymentTests):
         agent2.deploy()
         self.assertEqual(agent2.status()['phase'], 'succeeded')
         self.assertEqual(removed, [])
+
+    def test_legacy_pre_manifest_docker_cp_path_missing_and_symlink_rejection(self):
+        # 1. command() classifies Docker's "No such container:path" and "Could not find the file"
+        # as path_missing, while preserving real "No such container" as container_missing.
+        fake_res = SimpleNamespace(returncode=1, stdout='', stderr='Error: No such container:path: abc:/app/manifest.json')
+        with patch.object(subprocess, 'run', return_value=fake_res):
+            with self.assertRaises(m.DeploymentError) as cm:
+                m.command(['docker', 'cp', 'abc:/app/manifest.json', 'x'])
+        self.assertEqual(cm.exception.code, 'path_missing')
+
+        fake_res2 = SimpleNamespace(returncode=1, stdout='', stderr='Error response from daemon: Could not find the file /app/manifest.json in container abc')
+        with patch.object(subprocess, 'run', return_value=fake_res2):
+            with self.assertRaises(m.DeploymentError) as cm2:
+                m.command(['docker', 'cp', 'abc:/app/manifest.json', 'x'])
+        self.assertEqual(cm2.exception.code, 'path_missing')
+
+        fake_res3 = SimpleNamespace(returncode=1, stdout='', stderr='Error: No such container: abc')
+        with patch.object(subprocess, 'run', return_value=fake_res3):
+            with self.assertRaises(m.DeploymentError) as cm3:
+                m.command(['docker', 'inspect', 'abc'])
+        self.assertEqual(cm3.exception.code, 'container_missing')
+
+        # 2. stage_host_files falls back cleanly on path_missing (older Docker <= v0.11.0 upgrade hop).
+        agent = self.agent()
+        orig_run = agent.run
+
+        def path_missing_manifest(args, timeout=180):
+            if args[:2] == ['docker', 'cp'] and args[2].endswith(':/app/manifest.json'):
+                raise m.DeploymentError('path_missing')
+            return orig_run(args, timeout)
+
+        agent.run = path_missing_manifest
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'succeeded')
+        self.assertEqual((self.host / 'deploy-agent.py').read_bytes(), b'NEW_AGENT = 2\n')
+
+        # 3. stage_host_files rejects symlinks copied out of a container image.
+        agent2 = self.agent()
+        with patch.object(Path, 'is_symlink', return_value=True):
+            agent2.deploy()
+        self.assertEqual(agent2.status()['phase'], 'failed')
+
+    def test_rollback_guards_missing_backup_and_assigns_fresh_job_id(self):
+        agent = self.agent()
+        self.assertTrue(agent.start())
+        agent.worker.join(5)
+        self.assertEqual(agent.status()['phase'], 'succeeded')
+        deploy_job_id = agent.state['job_id']
+        backup_dir = Path(agent.state['host_backup'])
+        shutil.rmtree(backup_dir)
+
+        # Missing backup directory must fail restore_host_files WITHOUT deleting installed host files.
+        with self.assertRaises(m.DeploymentError) as cm:
+            agent.restore_host_files()
+        self.assertEqual(cm.exception.code, 'host_backup_missing')
+        self.assertTrue((self.host / 'deploy-agent.py').exists())
+        self.assertTrue((self.host / 'panel-host.py').exists())
+
+        # Local rollback assigns a new job_id and sets phase='rolling_back' immediately.
+        agent.save(host_backup=None, host_changed=[])
+        started = agent.start(recover=True)
+        self.assertTrue(started)
+        rollback_job_id = agent.state['job_id']
+        self.assertNotEqual(rollback_job_id, deploy_job_id)
+        agent.worker.join(5)
+        self.assertEqual(agent.status()['phase'], 'rolled_back')
+
+        # Rollback is refused when previous_tag is absent from state.
+        agent.save(previous_tag=None)
+        self.assertFalse(agent.start(recover=True))
+
+    def test_prune_old_images_handles_prefix_normalization_and_short_ids(self):
+        active_hex = 'c' * 64
+        old_hex = 'b' * 64
+        stale_id = 'sha256:' + '9' * 64
+        removed = []
+        agent = self.agent()
+        orig = agent.run
+
+        def run(args, timeout=180):
+            if args[:3] == ['docker', 'image', 'inspect'] and args[-1] == m.LOCAL_IMAGE:
+                return 'sha256:' + active_hex
+            if args[:2] == ['docker', 'images']:
+                # Mix unprefixed full id, 12-char short id, prefixed id, and a stale image.
+                return '\n'.join([active_hex, old_hex[:12], 'sha256:' + old_hex, stale_id])
+            if args[:3] == ['docker', 'image', 'rm']:
+                removed.append(args[3])
+                return ''
+            return orig(args, timeout)
+
+        agent.run = run
+        pruned = agent.prune_old_images(snapshots=[{'target': {'name': 'main'}, 'image': old_hex}], previous_tag=old_hex)
+        self.assertEqual(pruned, [stale_id])
+        self.assertEqual(removed, [stale_id])
+
+    def test_http_rejects_duplicate_content_length_and_unicode_digits(self):
+        agent = self.agent()
+        agent.start = lambda recover=False: True
+        server = ThreadingHTTPServer(('127.0.0.1', 0), m.handler(agent, 'test-' + 'a' * 32))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.create_connection(('127.0.0.1', server.server_port), timeout=3) as s:
+                s.sendall(
+                    b'POST /v1/deploy HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1\r\n'
+                    b'Authorization: Bearer test-' + b'a' * 32 + b'\r\n'
+                    b'Content-Length: 2\r\n'
+                    b'Content-Length: 2\r\n'
+                    b'Connection: close\r\n\r\n{}'
+                )
+                resp = s.recv(4096)
+            self.assertIn(b' 400 ', resp)
+
+            # Non-ASCII superscript digit in Content-Length on unauthorized request must not crash discard_body.
+            with socket.create_connection(('127.0.0.1', server.server_port), timeout=3) as s:
+                s.sendall(
+                    b'POST /v1/deploy HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1\r\n'
+                    b'Content-Length: \xc2\xb2\r\n'
+                    b'Connection: close\r\n\r\n'
+                )
+                resp2 = s.recv(4096)
+            self.assertIn(b' 401 ', resp2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(2)
+
+    def test_remote_validation_issuer_and_installer_edge_cases(self):
+        # 1. Dot-segment GitHub repository names are rejected in deploy-agent and issue-deploy-command.
+        for bad_repo in ['../evil', 'owner/..', './repo', '../..', 'owner/.']:
+            with self.assertRaises(ValueError):
+                m.remote_url(bad_repo, 'main')
+
+        issuer_spec = importlib.util.spec_from_file_location('issue_cmd_edge', Path(__file__).parents[1] / 'scripts/issue-deploy-command.py')
+        issuer = importlib.util.module_from_spec(issuer_spec)
+        issuer_spec.loader.exec_module(issuer)
+        for bad_repo in ['../evil', 'owner/..', '../..']:
+            with self.assertRaises(ValueError):
+                issuer.publish(bad_repo, 'tok', 'main', 'deploy')
+        with self.assertRaises(ValueError):
+            issuer.publish('example/mirasim', 'tok\r\nInjected: 1', 'main', 'deploy')
+        with self.assertRaises(ValueError):
+            issuer.make_command('main', 'deploy', now=True)
+
+        # 2. Non-string remote command id and empty hmac_key_file are rejected.
+        now = int(time.time())
+        remote = {'repository': 'example/mirasim', 'target': 'main', 'enrolled_at': now - 10}
+        with self.assertRaises(ValueError):
+            m.validate_remote_command({
+                'id': 10 ** 31, 'target': 'main', 'action': 'deploy',
+                'issued_at': now - 1, 'expires_at': now + 60,
+            }, remote, now=now)
+        with self.assertRaises(ValueError):
+            m.validate_remote_command({
+                'id': 'a' * 32, 'target': 'main', 'action': 'deploy',
+                'issued_at': now - 1, 'expires_at': now + 60,
+            }, {**remote, 'hmac_key_file': ''}, now=now)
+
+        # 3. install-panel.py strict origin validation and atomic file write helper.
+        inst_spec = importlib.util.spec_from_file_location('install_panel_edge', Path(__file__).parents[1] / 'scripts/install-panel.py')
+        installer = importlib.util.module_from_spec(inst_spec)
+        inst_spec.loader.exec_module(installer)
+        for bad_origin in ['https://@example.com', 'https://:pass@example.com', 'https://:443', 'https://example.com:99999', 'https://example.com\n']:
+            with self.assertRaises(ValueError):
+                installer.origin(bad_origin)
+        target_file = self.root / 'atomic_out' / 'panel-host.py'
+        installer._write_atomic_file(target_file, b'CONTENT = 1\n', 0o644)
+        self.assertEqual(target_file.read_bytes(), b'CONTENT = 1\n')
+        self.assertEqual(list(target_file.parent.glob('*.tmp')), [])
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node needed to execute the real readiness probe')
