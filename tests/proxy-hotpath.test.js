@@ -118,8 +118,17 @@ test('setting.json is re-read only when the file changes', async (t) => {
   const { cfg, post, msg, settingFile, writeCredential } = await setup(t);
   assert.equal((await post('/v1/messages', msg('warm'))).status, 200);
   const realRead = fs.readFileSync;
+  const realReadAsync = fs.promises.readFile;
   let reads = 0;
-  fs.readFileSync = function (file, ...rest) { if (path.resolve(String(file)) === path.resolve(settingFile)) reads++; return realRead.call(this, file, ...rest); };
+  let syncReads = 0;
+  fs.readFileSync = function (file, ...rest) {
+    if (path.resolve(String(file)) === path.resolve(settingFile)) { reads++; syncReads++; }
+    return realRead.call(this, file, ...rest);
+  };
+  fs.promises.readFile = function (file, ...rest) {
+    if (path.resolve(String(file)) === path.resolve(settingFile)) reads++;
+    return realReadAsync.call(this, file, ...rest);
+  };
   try {
     for (let i = 0; i < 3; i++) assert.equal((await post('/v1/messages', msg('again'))).status, 200);
     assert.equal(reads, 0, 'unchanged file: no read, parse or key import per request');
@@ -127,7 +136,8 @@ test('setting.json is re-read only when the file changes', async (t) => {
     writeCredential('access-2');   // replaced from outside, e.g. a manual import
     assert.equal((await post('/v1/messages', msg('after'))).status, 200);
     assert.ok(reads >= 1, 'a changed file is read again');
-  } finally { fs.readFileSync = realRead; }
+    assert.equal(syncReads, 0, 'hot-path credential reload stays asynchronous');
+  } finally { fs.readFileSync = realRead; fs.promises.readFile = realReadAsync; }
   assert.equal(b.getRelay(cfg).credential.access, 'access-2');
 });
 

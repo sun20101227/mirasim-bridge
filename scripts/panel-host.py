@@ -56,6 +56,16 @@ FALLBACK_READ_OPS = {'status', 'summary', 'models', 'profiles', 'groups', 'accou
                      'space-backend'}
 OP_RE = re.compile(r'[a-z][a-z0-9/-]{0,63}')
 MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024
+_HTTP_POOL_MAX_PER_ENDPOINT = 4
+_HTTP_POOL_IDLE_TTL = 45.0
+_REUSED_CONN_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.CannotSendRequest,
+    http.client.BadStatusLine,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
 
 # The host handler runs on a ThreadingHTTPServer: guard the shared cache.
 _asset_cache = {}
@@ -132,6 +142,8 @@ class Console:
         self._bridge_gen = {}
         self._bridge_epoch = 0
         self._bridge_lock = threading.Lock()
+        self._http_pools = {}
+        self._http_pool_lock = threading.Lock()
 
     def audit(self, action, target, ok):
         with self.event_lock:
@@ -154,14 +166,85 @@ class Console:
     def target(self, name):
         return next((t for t in self.agent.targets if t['name'] == name), None)
 
+    def close(self):
+        self._close_pool(None)
+
+    def __del__(self):
+        try:
+            self._close_pool(None)
+        except Exception:
+            pass
+
+    def _close_pool(self, addr=None):
+        with self._http_pool_lock:
+            if addr is None:
+                buckets = list(self._http_pools.values())
+                self._http_pools.clear()
+            else:
+                bucket = self._http_pools.pop(addr, None)
+                buckets = [bucket] if bucket else []
+        for bucket in buckets:
+            for conn, _ in bucket:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _borrow_conn(self, host, port):
+        addr = (host, port)
+        now = time.monotonic()
+        stale = []
+        picked = None
+        with self._http_pool_lock:
+            bucket = self._http_pools.get(addr)
+            while bucket:
+                conn, used_at = bucket.pop()
+                if now - used_at < _HTTP_POOL_IDLE_TTL and conn.sock is not None:
+                    picked = conn
+                    break
+                stale.append(conn)
+            if bucket is not None and not bucket:
+                self._http_pools.pop(addr, None)
+        for conn in stale:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if picked is not None:
+            return picked, True
+        return http.client.HTTPConnection(host, port, timeout=55), False
+
+    def _return_conn(self, host, port, conn):
+        addr = (host, port)
+        now = time.monotonic()
+        discard = False
+        with self._http_pool_lock:
+            bucket = self._http_pools.setdefault(addr, [])
+            if len(bucket) < _HTTP_POOL_MAX_PER_ENDPOINT:
+                bucket.append((conn, now))
+            else:
+                discard = True
+        if discard:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def evict_bridge_cache(self, name=None):
+        addr = None
         with self._bridge_lock:
             if name is None:
                 self._bridge_epoch += 1
                 self._bridge_cache.clear()
             else:
                 self._bridge_gen[name] = self._bridge_gen.get(name, 0) + 1
-                self._bridge_cache.pop(name, None)
+                old = self._bridge_cache.pop(name, None)
+                if old:
+                    addr = (old['host'], old['port'])
+        if name is None:
+            self._close_pool(None)
+        elif addr is not None:
+            self._close_pool(addr)
 
     def _cached_endpoint(self, name):
         with self._bridge_lock:
@@ -301,25 +384,37 @@ class Console:
 
     def _post_bridge(self, endpoint, operation, data):
         body = json.dumps(data).encode('utf-8')
-        conn = http.client.HTTPConnection(endpoint['host'], endpoint['port'], timeout=55)
-        try:
-            conn.request(
-                'POST',
-                '/__panel/' + operation,
-                body=body,
-                headers={
-                    'Content-Type': 'application/json',
-                    'X-Panel-Key': endpoint['panel_key'],
-                    'Content-Length': str(len(body)),
-                },
-            )
-            res = conn.getresponse()
-            raw = res.read(MAX_BRIDGE_RESPONSE_BYTES + 1)
-        finally:
-            conn.close()
-        if len(raw) > MAX_BRIDGE_RESPONSE_BYTES:
-            raise ValueError('Bridge response too large')
-        return res.status, raw
+        host, port = endpoint['host'], endpoint['port']
+        headers = {
+            'Content-Type': 'application/json',
+            'X-Panel-Key': endpoint['panel_key'],
+            'Content-Length': str(len(body)),
+            'Connection': 'keep-alive',
+        }
+        for attempt in range(2):
+            conn, reused = self._borrow_conn(host, port)
+            keep = False
+            try:
+                conn.request('POST', '/__panel/' + operation, body=body, headers=headers)
+                res = conn.getresponse()
+                raw = res.read(MAX_BRIDGE_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_BRIDGE_RESPONSE_BYTES:
+                    raise ValueError('Bridge response too large')
+                keep = not res.will_close
+                return res.status, raw
+            except _REUSED_CONN_ERRORS:
+                keep = False
+                if reused and attempt == 0:
+                    continue
+                raise
+            finally:
+                if keep:
+                    self._return_conn(host, port, conn)
+                else:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
 
     def _fetch_ops(self, endpoint):
         status, raw = self._post_bridge(endpoint, '_ops', {})

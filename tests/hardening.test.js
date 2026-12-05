@@ -159,3 +159,92 @@ test('web/api.js reports clean HTTP status on non-JSON reverse proxy error pages
     dom.setEnv(null);
   }
 });
+
+test('waitForSlot enforces maxWaiters cap immediately without leaking waiters', async () => {
+  const { EventEmitter } = require('node:events');
+  const { waitForSlot, releaseSlot } = require('../lib/proxy');
+  const ctx = { inflight: 1, slotWaiters: [] };
+  const makeReq = () => Object.assign(new EventEmitter(), { res: null });
+  const makeRes = () => Object.assign(new EventEmitter(), { writableEnded: false });
+
+  const w1 = waitForSlot(ctx, 5000, makeReq(), makeRes(), 2);
+  const w2 = waitForSlot(ctx, 5000, makeReq(), makeRes(), 2);
+  assert.equal(ctx.slotWaiters.length, 2);
+
+  // Third waiter exceeds maxWaiters=2 and fast-fails immediately.
+  const rejected = await waitForSlot(ctx, 5000, makeReq(), makeRes(), 2);
+  assert.equal(rejected, false);
+  assert.equal(ctx.slotWaiters.length, 2);
+
+  // Release both queued waiters cleanly so no timers leak.
+  const cfg = { forward: { max_concurrency: 1 }, local_only: { enabled: false } };
+  releaseSlot(ctx, cfg);
+  releaseSlot(ctx, cfg);
+  assert.equal(await w1, true);
+  assert.equal(await w2, true);
+  assert.equal(ctx.slotWaiters.length, 0);
+});
+
+test('createShutdownHandler flushes pending usageStore queue and closes SpaceGateway', async () => {
+  const { createShutdownHandler } = require('../lib/proxy');
+  const { DEFAULT_CONFIG, deepMerge } = require('../lib/config');
+  let flushed = false;
+  let gwClosed = false;
+  let exitCode = null;
+  let releaseUsage;
+  const usageQueue = new Promise((r) => { releaseUsage = () => { flushed = true; r(); }; });
+
+  const cfg = deepMerge({}, DEFAULT_CONFIG);
+  cfg.shutdown = { total_timeout_sec: 5, drain_timeout_sec: 1 };
+  cfg._spaceGateway = { close() { gwClosed = true; } };
+  const ctx = { inflight: 0, usageStore: { queue: usageQueue } };
+
+  setTimeout(releaseUsage, 30);
+  const shutdown = createShutdownHandler(cfg, ctx, {
+    server: { close() {}, closeAllConnections() {} },
+    registration: async () => {},
+    stopHealth() {},
+    exit(code) { exitCode = code; },
+  });
+  await shutdown('SIGTERM');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(flushed, true, 'usageStore queue must flush before exit');
+  assert.equal(gwClosed, true, 'SpaceGateway must be closed on shutdown');
+  assert.equal(exitCode, 0);
+});
+
+test('RelayClient.diskCredential runs asynchronously and detects external setting.json replacements', async () => {
+  const crypto = require('node:crypto');
+  const { RelayClient } = require('../lib/relay');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mirasim-async-cred-'));
+  try {
+    const file = path.join(dir, 'setting.json');
+    const pair = crypto.generateKeyPairSync('ed25519');
+    const pem = pair.privateKey.export({ format: 'pem', type: 'pkcs8' });
+    const makeCred = (tok) => JSON.stringify({
+      type: 'mirasim',
+      access_token: tok,
+      refresh_token: 'ref-' + tok,
+      device_private_key: pem,
+      device_id: 'dev-1',
+      expired: new Date(Date.now() + 3600_000).toISOString(),
+    });
+    fs.writeFileSync(file, makeCred('tok-first'), { mode: 0o600 });
+    const client = new RelayClient({
+      setting_json: file,
+      url: 'http://127.0.0.1:1',
+      auth_url: 'http://127.0.0.1:1',
+    });
+    const first = await client.diskCredential();
+    assert.equal(first.access, 'tok-first');
+
+    // Replace on disk with different size/mtime and verify immediate async pickup.
+    fs.writeFileSync(file, makeCred('tok-second-updated'), { mode: 0o600 });
+    const future = new Date(Date.now() + 5000);
+    fs.utimesSync(file, future, future);
+    const second = await client.diskCredential();
+    assert.equal(second.access, 'tok-second-updated');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -366,6 +366,7 @@ class Agent:
         self.worker = None
         self.host_dir = Path(config.get('host_dir') or HOST_DIR)
         self.self_update = config.get('self_update', True) is True
+        self.prune_images = config.get('prune_old_images', True) is True
         self.targets = config['targets']
         if not self.targets or len(self.targets) > 32:
             raise ValueError('Configure between 1 and 32 bridge targets')
@@ -417,68 +418,81 @@ class Agent:
         return detail
 
     # --- host tool self-update -------------------------------------------------------------
+    def cleanup_stale_stages(self):
+        import shutil
+        parent = self.state_file.parent
+        if not parent.is_dir():
+            return
+        for entry in parent.iterdir():
+            if entry.is_dir() and entry.name.startswith('stage-'):
+                shutil.rmtree(entry, ignore_errors=True)
+
     def stage_host_files(self, image, job):
         import shutil
         stage = self.state_file.parent / ('stage-' + job)
         if stage.exists():
             shutil.rmtree(stage)
         stage.mkdir(mode=0o700)
-        container = self.run(['docker', 'create', '--network', 'none', image, '--version'])
-        if not re.fullmatch(r'[0-9a-f]{12,64}', container):
-            raise ValueError('Unexpected container id')
-        target_files = HOST_FILES
         try:
-            # Stage the NEW image's manifest first so newly added web assets are
-            # installed atomically on the first upgrade instead of needing a second deploy.
-            manifest_dest = stage / 'manifest.json'
-            has_manifest = True
+            container = self.run(['docker', 'create', '--network', 'none', image, '--version'])
+            if not re.fullmatch(r'[0-9a-f]{12,64}', container):
+                raise ValueError('Unexpected container id')
+            target_files = HOST_FILES
             try:
-                self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
-            except DeploymentError as exc:
-                if exc.code != 'docker_operation_failed':
-                    raise
-                # Older pre-manifest release image (<= v0.11.0): fall back to known host files.
-                has_manifest = False
-                if manifest_dest.exists():
-                    manifest_dest.unlink()
-            if has_manifest:
-                manifest_raw = manifest_dest.read_bytes()
-                if not manifest_raw:
-                    raise ValueError('Release image is missing a host file')
-                target_files = _host_files_from_manifest(json.loads(manifest_raw.decode('utf-8')))
-            else:
-                local_manifest = self.host_dir / 'manifest.json'
-                if local_manifest.is_file():
-                    base_files = _host_files_from_manifest(json.loads(local_manifest.read_text(encoding='utf-8')))
-                elif _manifest_path() is not None:
-                    base_files = HOST_FILES
+                # Stage the NEW image's manifest first so newly added web assets are
+                # installed atomically on the first upgrade instead of needing a second deploy.
+                manifest_dest = stage / 'manifest.json'
+                has_manifest = True
+                try:
+                    self.run(['docker', 'cp', container + ':/app/manifest.json', str(manifest_dest)])
+                except DeploymentError as exc:
+                    if exc.code != 'docker_operation_failed':
+                        raise
+                    # Older pre-manifest release image (<= v0.11.0): fall back to known host files.
+                    has_manifest = False
+                    if manifest_dest.exists():
+                        manifest_dest.unlink()
+                if has_manifest:
+                    manifest_raw = manifest_dest.read_bytes()
+                    if not manifest_raw:
+                        raise ValueError('Release image is missing a host file')
+                    target_files = _host_files_from_manifest(json.loads(manifest_raw.decode('utf-8')))
                 else:
-                    base_files = _fallback_host_files(self.host_dir)
-                target_files = {k: v for k, v in base_files.items() if k != 'manifest.json'}
-            for name, source in target_files.items():
-                if name == 'manifest.json':
-                    continue
-                dest = stage / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                self.run(['docker', 'cp', container + ':' + source, str(dest)])
-        finally:
-            try:
-                self.run(['docker', 'rm', '-f', container])
-            except RuntimeError:
-                pass
-        changed = []
-        for name in target_files:
-            data = (stage / name).read_bytes()
-            if not data:
-                raise ValueError('Release image is missing a host file')
-            if name.endswith('.py'):
-                compile(data, name, 'exec')  # never install a script this interpreter cannot parse
-            elif name.endswith('.json'):
-                json.loads(data.decode('utf-8'))  # never install a corrupt manifest
-            current = self.host_dir / name
-            if not current.exists() or current.read_bytes() != data:
-                changed.append(name)
-        return {'dir': str(stage), 'changed': changed}
+                    local_manifest = self.host_dir / 'manifest.json'
+                    if local_manifest.is_file():
+                        base_files = _host_files_from_manifest(json.loads(local_manifest.read_text(encoding='utf-8')))
+                    elif _manifest_path() is not None:
+                        base_files = HOST_FILES
+                    else:
+                        base_files = _fallback_host_files(self.host_dir)
+                    target_files = {k: v for k, v in base_files.items() if k != 'manifest.json'}
+                for name, source in target_files.items():
+                    if name == 'manifest.json':
+                        continue
+                    dest = stage / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    self.run(['docker', 'cp', container + ':' + source, str(dest)])
+            finally:
+                try:
+                    self.run(['docker', 'rm', '-f', container])
+                except RuntimeError:
+                    pass
+            changed = []
+            for name in target_files:
+                data = (stage / name).read_bytes()
+                if not data:
+                    raise ValueError('Release image is missing a host file')
+                if name.endswith('.py'):
+                    compile(data, name, 'exec')  # never install a script this interpreter cannot parse
+                elif name.endswith('.json'):
+                    json.loads(data.decode('utf-8'))  # never install a corrupt manifest
+                current = self.host_dir / name
+                if not current.exists() or current.read_bytes() != data:
+                    changed.append(name)
+            return {'dir': str(stage), 'changed': changed}
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
 
     def install_host_file(self, source, dest):
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
@@ -637,8 +651,44 @@ class Agent:
         if restart:
             self.schedule_service_restart(self.state.get('job_id') or secrets.token_hex(6))
 
+    def prune_old_images(self, snapshots=None, previous_tag=None):
+        """Remove older bridge images from the configured repository while preserving
+        the active local image, the previous rollback tag, all target snapshot images,
+        and any image still referenced by a container (never passes -f)."""
+        if not self.prune_images:
+            return []
+        keep = set()
+        if isinstance(previous_tag, str) and previous_tag:
+            keep.add(previous_tag)
+        for item in snapshots or ():
+            img = item.get('image') if isinstance(item, dict) else None
+            if isinstance(img, str) and img:
+                keep.add(img)
+        current_id = self.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', LOCAL_IMAGE]).strip()
+        if not current_id:
+            return []
+        keep.add(current_id)
+        raw = self.run(['docker', 'images', '--no-trunc', '--format', '{{.ID}}', self.cfg['image_repository']])
+        seen, removed = set(), []
+        for line in raw.splitlines():
+            img_id = line.strip()
+            if not img_id or img_id in seen or img_id in keep:
+                continue
+            if not re.fullmatch(r'(?:sha256:)?[0-9a-f]{12,64}', img_id):
+                continue
+            seen.add(img_id)
+            try:
+                self.run(['docker', 'image', 'rm', img_id], timeout=60)
+                removed.append(img_id)
+            except Exception:
+                # Image may still be referenced by a stopped container or another tag.
+                pass
+        return removed
+
     def deploy(self):
+        import shutil
         changed = False
+        stage = None
         step, target = 'fetch_manifest', None
         try:
             manifest = self.fetch(self.cfg['manifest_url'], self.cfg['image_repository'])
@@ -673,6 +723,10 @@ class Agent:
             host_updated = self.apply_host_files(stage)
             restart = host_updated and any(name in SERVICE_FILES for name in stage['changed'])
             self.save(phase='succeeded', error=None, host_updated=host_updated, host_restart=restart)
+            try:
+                self.prune_old_images(snapshots=snapshots, previous_tag=previous)
+            except Exception:
+                pass
             if restart:
                 self.schedule_service_restart(job)
         except Exception as exc:
@@ -684,6 +738,9 @@ class Agent:
                 self.rollback()
             else:
                 self.save(phase='failed', error='Release preparation failed; running containers unchanged')
+        finally:
+            if stage and stage.get('dir'):
+                shutil.rmtree(stage['dir'], ignore_errors=True)
 
     def start(self, recover=False, remote_command=None):
         if not self.lock.acquire(blocking=False):
@@ -806,6 +863,9 @@ def serve(config):
         agent.start(recover=True)
     elif agent.state.get('phase') in ACTIVE:
         agent.save(phase='failed', error='Release preparation interrupted; containers unchanged')
+        agent.cleanup_stale_stages()
+    else:
+        agent.cleanup_stale_stages()
     stopped = threading.Event()
     poller = None
     if config.get('remote_control'):

@@ -681,6 +681,7 @@ class PanelHostTests(unittest.TestCase):
             res_after_rotate = console.call({'operation': 'summary'})
             self.assertEqual(res_after_rotate['account_name'], 'node-real-main')
             self.assertEqual(console._bridge_cache['main']['panel_key'], rotated_key)
+            console.close()
         finally:
             try:
                 proc.kill()
@@ -740,3 +741,75 @@ class PanelHostTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join()
+
+    def test_bridge_http_pool_reuses_keepalive_and_recovers_from_stale_socket(self):
+        accepted = []
+        close_after_reply = {'flag': False}
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                self.rfile.read(length)
+                if self.path == '/__panel/_ops':
+                    payload = json.dumps({'ok': True, 'operations': ['summary'], 'read_operations': ['summary']}).encode('utf-8')
+                else:
+                    payload = json.dumps({'ok': True, 'conns': len(accepted)}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                if close_after_reply['flag']:
+                    self.send_header('Connection', 'close')
+                    self.close_connection = True
+                else:
+                    self.send_header('Connection', 'keep-alive')
+                self.end_headers()
+                self.wfile.write(payload)
+
+        class CountingServer(ThreadingHTTPServer):
+            def get_request(self):
+                sock, addr = super().get_request()
+                accepted.append(sock)
+                return sock, addr
+
+        server = CountingServer(('127.0.0.1', 0), KeepAliveHandler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            console = p.Console(self.agent, m.atomic_json)
+            endpoint = {'host': '127.0.0.1', 'port': server.server_port, 'panel_key': '7' * 64,
+                        'ops': {'summary'}, 'read_ops': {'summary'}, 'ops_probed': True}
+            console._bridge_cache['main'] = endpoint
+
+            # Three sequential requests reuse a single keep-alive TCP connection.
+            r1 = console.call({'operation': 'summary'})
+            r2 = console.call({'operation': 'summary'})
+            r3 = console.call({'operation': 'summary'})
+            self.assertEqual([r1['conns'], r2['conns'], r3['conns']], [1, 1, 1])
+
+            # Server drops the pooled idle socket; next call transparently reconnects once.
+            for sock in list(accepted):
+                try:
+                    sock.shutdown(2)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            time.sleep(0.05)
+            r4 = console.call({'operation': 'summary'})
+            self.assertTrue(r4['ok'])
+            self.assertEqual(len(accepted), 2)
+
+            # Evicting cache closes idle pooled sockets cleanly.
+            console.evict_bridge_cache('main')
+            self.assertEqual(console._http_pools, {})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()

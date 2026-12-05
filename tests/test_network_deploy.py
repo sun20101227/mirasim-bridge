@@ -574,6 +574,65 @@ class HostSelfUpdateTests(DeploymentTests):
         agent.deploy()
         self.assertEqual(agent.status()['failure'], {'step': 'snapshot', 'code': 'duplicate_compose_project'})
 
+    def test_failed_deploy_and_startup_clean_up_stage_directories(self):
+        agent = self.agent()
+        orig = agent.run
+        # Fail at snapshot AFTER stage_host_files already created stage-<job>.
+        agent.run = lambda args, **kw: '' if args[-3:] == ['ps', '-q', 'bridge'] else orig(args, **kw)
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'failed')
+        self.assertFalse(list((self.root / 'state').glob('stage-*')), 'failed deploy must remove its stage directory')
+
+        # Orphaned stage directory from a sudden crash is swept on startup.
+        orphan = self.root / 'state' / 'stage-orphan123'
+        orphan.mkdir(parents=True, exist_ok=True)
+        (orphan / 'deploy-agent.py').write_text('stale')
+        agent.cleanup_stale_stages()
+        self.assertFalse(orphan.exists())
+        self.assertTrue((self.root / 'state' / 'state.json').exists())
+
+    def test_prune_old_images_keeps_active_and_rollback_images(self):
+        active_id = 'sha256:' + 'c' * 64
+        stale_1 = 'sha256:' + '1' * 64
+        stale_2 = 'sha256:' + '2' * 64
+        removed = []
+        active_tagged = False
+
+        agent = self.agent()
+        orig = agent.run
+
+        def run(args, timeout=180):
+            nonlocal active_tagged
+            if args[:2] == ['docker', 'tag'] and args[-1] == m.LOCAL_IMAGE:
+                active_tagged = True
+            if args[:3] == ['docker', 'image', 'inspect'] and args[-1] == m.LOCAL_IMAGE:
+                return active_id if active_tagged else OLD
+            if args[:2] == ['docker', 'images']:
+                return '\n'.join([active_id, OLD, stale_1, stale_2, stale_1])
+            if args[:3] == ['docker', 'image', 'rm']:
+                self.assertNotIn('-f', args)
+                self.assertNotIn('--force', args)
+                removed.append(args[3])
+                return ''
+            return orig(args, timeout)
+
+        agent.run = run
+        agent.deploy()
+        self.assertEqual(agent.status()['phase'], 'succeeded')
+        self.assertEqual(removed, [stale_1, stale_2])
+        self.assertNotIn(OLD, removed, 'rollback tag must never be pruned')
+        self.assertNotIn(active_id, removed, 'active image must never be pruned')
+
+        # Opting out via prune_old_images=False skips pruning completely.
+        removed.clear()
+        active_tagged = False
+        self.cfg['prune_old_images'] = False
+        agent2 = self.agent()
+        agent2.run = run
+        agent2.deploy()
+        self.assertEqual(agent2.status()['phase'], 'succeeded')
+        self.assertEqual(removed, [])
+
 
 @unittest.skipUnless(shutil.which('node'), 'Node needed to execute the real readiness probe')
 class ReadinessProbeTests(unittest.TestCase):
