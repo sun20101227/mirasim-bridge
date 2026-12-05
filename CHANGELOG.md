@@ -1,5 +1,19 @@
 # 变更记录
 
+## 0.11.3 — 2026-12-05
+
+升级说明：沿用原有网页一键升级即可（完全兼容从 `≤ 0.11.0` 或 `0.11.2` 直接升级），现有配置与凭证不变。
+
+- **转发热路径与生命周期加固**：
+  - `lib/proxy.js` 为并发等待队列 `slotWaiters` 增加上限（`Math.max(16, limit * 8)`），突发超载时快速返回 `503` 让 sub2api 及时切号。
+  - `createShutdownHandler` 排空在途请求后，在剩余超时预算内（最多 2s）等待 `usageStore.queue` 与失败日志落盘完成，并主动关闭已打开的 `SpaceGateway` WebSocket 及共享 `relay` 空闲 keep-alive socket。
+  - `lib/relay.js` 将 `ensureAccess()` 热路径的 `diskCredential()` 改为异步 `fs.promises.stat` / `fs.promises.readFile`，消除云盘/高并发下的事件循环同步阻塞。
+  - 将代理响应、错误分类、目录过滤与流式恢复抽为无环模块 `lib/proxy-response.js`（同步更新 `manifest.json` 与 `.dockerignore`），`lib/proxy.js` 瘦身至约 700 行。
+- **宿主机后台与发布运维优化**：
+  - `scripts/deploy-agent.py` 自动清理失败升级与进程意外中断遗留的 `stage-*` 临时目录；升级成功后默认安全裁剪同仓库更早的悬空旧镜像（严格保留当前 `mirasim-bridge:local`、上一回退点 `previous_tag` 及容器引用镜像，绝不传 `-f`，可用 `prune_old_images: false` 关闭）。
+  - `scripts/panel-host.py` 为宿主机到 bridge 容器的 `/__panel/` 调用增加线程安全 HTTP/1.1 Keep-Alive 连接池（每端点最多 4 条、空闲 45s 回收），并在复用空闲连接被对端关闭时透明重连一次，降低多账号轮询的 `TIME_WAIT` 开销。
+  - GitHub Actions 工作流（`ci.yml`、`publish.yml`、`remote-deploy.yml`）升级至 Node 24 原生版本（`actions/checkout@v6`、`actions/setup-node@v6`、`docker/*@v4`、`docker/build-push-action@v7`）。
+
 ## 0.11.2 — 2026-12-05
 
 升级说明：修复从 `0.11.0` 及更早版本网页一键升级后的宿主机重启兼容性问题，并增强 `snapshot`（记录原容器）失败诊断；请直接升级到 `0.11.2`（跳过 `0.11.1`）。
