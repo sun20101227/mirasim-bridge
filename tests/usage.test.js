@@ -143,3 +143,148 @@ test('real bridge pass-through records Messages, Responses and compact without c
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROMPT|private reply|test-access|test-bridge/);
   assert.equal((await new UsageStore(path.join(dir, 'usage')).query()).total.requests, 7);
 });
+
+test('UsageObservation and estimate resist malformed payloads and inconsistent token counts', () => {
+  const obs = new UsageObservation('messages');
+  obs.accept(null);
+  obs.accept([]);
+  obs.accept({ type: 'error', message: 'upstream failed', response: { model: 'claude-ok', usage: { input_tokens: 10, output_tokens: 5 } } });
+  obs.accept({ type: 'message_delta', usage: 'not-an-object' });
+  obs.accept({ type: 'message_delta', usage: { output_tokens: 5 } });
+  obs.accept({ type: 'message_stop' });
+  assert.equal(obs.served, 'claude-ok');
+  assert.deepEqual(obs.snapshot(), {
+    input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, usage_state: 'complete',
+  });
+
+  const nonObj = new UsageObservation('responses');
+  nonObj.json(null);
+  nonObj.json({ usage: 'bad' });
+  assert.equal(nonObj.snapshot().usage_state, 'unknown');
+
+  assert.equal(estimate(record({ input_tokens: 10, cache_read_tokens: 50, cache_write_tokens: 0 }), rates), null);
+  assert.equal(estimate(record({ input_tokens: null }), rates), null);
+  assert.equal(estimate(null, rates), null);
+});
+
+test('UsageStore query captures UTC timestamp once across midnight, ignores corrupted non-string at and concurrent prune ENOENT', async t => {
+  const dir = temp(t);
+  const beforeMidnight = Date.parse('2026-09-26T23:59:59.999Z');
+  const afterMidnight = Date.parse('2026-09-27T00:00:00.001Z');
+  const seed = new UsageStore(dir, { now: () => beforeMidnight });
+  await seed.record(record({ model: 'claude-day1' }));
+
+  // Append a corrupted line with numeric `at` (previously passed validRow and crashed recent.sort) and __proto__ model.
+  const file = path.join(dir, '2026-09-26.jsonl');
+  fs.appendFileSync(file, JSON.stringify({
+    schema: 1, at: beforeMidnight, model: 'claude-bad-at', served_model: null, protocol: 'messages', ok: true,
+    status: 200, elapsed_ms: 1, attempts: 1, usage_state: 'complete',
+    input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, estimated_usd: null,
+  }) + '\n' + JSON.stringify({
+    schema: 1, at: new Date(beforeMidnight).toISOString(), model: '__proto__', served_model: null, protocol: 'messages', ok: true,
+    status: 200, elapsed_ms: 1, attempts: 1, usage_state: 'complete',
+    input_tokens: 1, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, estimated_usd: null,
+  }) + '\n');
+
+  // Clock crosses UTC midnight on the second call to now() inside query().
+  let calls = 0;
+  const crossing = new UsageStore(dir, { now: () => (calls++ === 0 ? beforeMidnight : afterMidnight) });
+  const result = await crossing.query({ days: 7 });
+  assert.equal(result.daily.length, 7);
+  assert.equal(new Set(result.daily.map((d) => d.day)).size, 7);
+  assert.equal(result.daily.at(-1).day, '2026-09-26');
+  assert.equal(result.total.requests, 1);
+  assert.equal(result.invalid_lines, 2);
+
+  // Concurrent prune ENOENT must not fail record() or latch storageError.
+  fs.writeFileSync(path.join(dir, '2026-08-01.jsonl'), '\n');
+  const realUnlink = fs.promises.unlink;
+  t.mock.method(fs.promises, 'unlink', async (target) => {
+    if (String(target).endsWith('2026-08-01.jsonl')) {
+      try { await realUnlink(target); } catch {}
+      const err = new Error('gone'); err.code = 'ENOENT'; throw err;
+    }
+    return realUnlink(target);
+  });
+  const pruner = new UsageStore(dir, { now: () => afterMidnight });
+  await pruner.record(record({ model: 'claude-day2' }));
+  assert.equal(pruner.dropped, 0);
+  assert.equal(pruner.storageError, false);
+});
+
+test('UsageStore readDay handles mid-stream errors, truncation, inode replacement, and pending queue settlement', async t => {
+  const { Readable } = require('node:stream');
+  const dir = temp(t);
+  const store = new UsageStore(dir, { now: () => NOW });
+
+  // Caller mutating rates after setPrice must not alter stored prices.
+  const mutableRates = { ...rates };
+  await store.setPrice('claude-test', mutableRates);
+  mutableRates.input = 9999;
+  assert.equal((await store.query()).prices['claude-test'].input, 3);
+
+  await store.record(record({ model: 'claude-one' }));
+  await store.record(record({ model: 'claude-two' }));
+  assert.equal((await store.query()).total.requests, 2);
+
+  // Mid-stream read error must not leave partial rows in cache or double-count on retry.
+  const dayFile = path.join(dir, '2026-09-26.jsonl');
+  const validLine = '\n' + JSON.stringify({
+    schema: 1, at: new Date(NOW).toISOString(), model: 'claude-three', served_model: null, protocol: 'messages', ok: true,
+    status: 200, elapsed_ms: 5, attempts: 1, usage_state: 'complete',
+    input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, estimated_usd: null,
+  }) + '\n';
+  fs.appendFileSync(dayFile, validLine);
+  const realCreate = fs.createReadStream;
+  let injected = false;
+  const mockCreate = t.mock.method(fs, 'createReadStream', (...args) => {
+    if (!injected) {
+      injected = true;
+      let sent = false;
+      return new Readable({
+        read() {
+          if (!sent) { sent = true; this.push(Buffer.from(validLine)); }
+          else this.destroy(new Error('disk read blip'));
+        },
+      });
+    }
+    return realCreate.apply(fs, args);
+  });
+  const degraded = await store.query();
+  assert.equal(degraded.storage_error, true);
+  assert.equal(degraded.total.requests, 0, 'failed readDay skips day without committing partial delta');
+  mockCreate.mock.restore();
+  const recovered = await store.query();
+  assert.equal(recovered.total.requests, 3, 'retry reads delta cleanly with zero double-counting');
+
+  // Truncation to 0 bytes resets cached totals.
+  fs.truncateSync(dayFile, 0);
+  assert.equal((await store.query()).total.requests, 0);
+
+  // Atomic file replacement with a brand-new same-size file is detected via inode change.
+  const rowA = '\n' + JSON.stringify({
+    schema: 1, at: new Date(NOW).toISOString(), model: 'claude-aaa', served_model: null, protocol: 'messages', ok: true,
+    status: 200, elapsed_ms: 5, attempts: 1, usage_state: 'complete',
+    input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, estimated_usd: null,
+  }) + '\n';
+  const rowB = '\n' + JSON.stringify({
+    schema: 1, at: new Date(NOW).toISOString(), model: 'claude-bbb', served_model: null, protocol: 'messages', ok: true,
+    status: 200, elapsed_ms: 5, attempts: 1, usage_state: 'complete',
+    input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, reasoning_tokens: null, estimated_usd: null,
+  }) + '\n';
+  assert.equal(Buffer.byteLength(rowA), Buffer.byteLength(rowB));
+  fs.writeFileSync(dayFile, rowA);
+  assert.equal((await store.query()).models[0].model, 'claude-aaa');
+  const tmpFile = dayFile + '.replace';
+  fs.writeFileSync(tmpFile, rowB);
+  fs.renameSync(tmpFile, dayFile);
+  assert.equal((await store.query()).models[0].model, 'claude-bbb');
+
+  // Fire-and-forget failed record settles dropped, storage_error, and pending BEFORE queue/query completes.
+  const freshStore = new UsageStore(dir, { now: () => NOW });
+  freshStore.record({ protocol: 'invalid-protocol', usage_state: 'complete' }); // intentionally not awaited
+  const afterFail = await freshStore.query();
+  assert.equal(afterFail.dropped, 1);
+  assert.equal(afterFail.storage_error, true);
+  assert.equal(freshStore.pending, 0);
+});

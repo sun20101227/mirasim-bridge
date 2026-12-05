@@ -180,3 +180,88 @@ test('real bridge route sends exactly one hi with bounded tokens and keeps ident
   await assert.rejects(panel.call('window-keeper', { enabled: true, model: 'unavailable', windows: ['5h'], max_per_day: 6 }), /请选择/);
   await assert.rejects(panel.call('window-keeper', { enabled: true, max_per_day: 1000 }), /无效/);
 });
+
+test('membership parses ISO plan_exp safely and rejects non-ISO/whitespace identity edge cases', () => {
+  const now = Date.parse('2026-09-26T08:00:00Z');
+  const active = summarizeMembership({ id: 'u1', plan: 'plus', plan_exp: '2026-10-01T00:00:00Z' }, now);
+  assert.equal(active.status, 'active');
+  assert.equal(active.expires_at, '2026-10-01T00:00:00.000Z');
+  const expired = summarizeMembership({ id: 'u1', plan: 'plus', plan_exp: '2026-09-01T00:00:00Z' }, now);
+  assert.equal(expired.status, 'expired');
+  // Numeric string "0" and non-ISO strings must not fall through to V8 Date.parse("0") === 2000-01-01.
+  assert.equal(summarizeMembership({ id: '   ', plan: 'free', plan_exp: '0' }, now).expires_at, null);
+  assert.equal(summarizeMembership({ id: '   ', plan: 'free', plan_exp: '0' }, now).account_ref, null);
+  assert.equal(summarizeMembership({ plan: 'free', plan_exp: 'not-a-date' }, now).status, 'expiry_unknown');
+});
+
+test('window-keeper never bricks state on stale/undated quota, rejects prototype keys, and handles lock/eligibility races', async (t) => {
+  const { cfg, ctx, read } = fixture(t);
+
+  // Prototype keys are rejected in validateConfig and readState, and ignored in quota windows.
+  assert.throws(() => keeper.validateConfig({ ...cfg.window_keeper, windows: ['toString'] }), /无效/);
+  assert.throws(() => keeper.validateConfig({ ...cfg.window_keeper, windows: ['constructor'] }), /无效/);
+
+  // Stale quota or missing observed_at must NOT write at:null and brick window-keeper.json!
+  const undatedQuota = { ...quota(), observed_at: undefined };
+  const io = { quota: async () => quota(), modelAllowed: async () => true, send: async () => ({ ok: true, status: 200 }) };
+  const res1 = await keeper.tick(cfg, { ...ctx, quota: undatedQuota }, io);
+  assert.equal(res1.reason, 'quota_unknown');
+  assert.doesNotThrow(() => read(), 'state file remains valid after undated quota');
+
+  const staleQuota = { ...quota(), stale: true };
+  const res2 = await keeper.tick(cfg, { ...ctx, quota: staleQuota }, io);
+  assert.equal(res2.reason, 'quota_unknown');
+  assert.deepEqual(read().observations, {}, 'stale quota never writes observations');
+
+  // Corrupted attempts ([null]) or prototype keys in observations/cooldowns throw state_invalid (never TypeError).
+  const stateFile = keeper.fileFor(cfg);
+  const validJson = read();
+  fs.writeFileSync(stateFile, JSON.stringify({ ...validJson, attempts: [null] }));
+  assert.throws(() => keeper.readState(stateFile, cfg.window_keeper.state_id), /state_invalid/);
+  fs.writeFileSync(stateFile, JSON.stringify({ ...validJson, cooldowns: { toString: 1 } }));
+  assert.throws(() => keeper.readState(stateFile, cfg.window_keeper.state_id), /state_invalid/);
+  fs.writeFileSync(stateFile, JSON.stringify(validJson));
+
+  // Lock EEXIST -> ENOENT race returns another_worker instead of state_or_probe_error.
+  const lockFile = stateFile + '.lock';
+  const realStat = fs.statSync;
+  fs.writeFileSync(lockFile, 'other-worker');
+  const mockStat = t.mock.method(fs, 'statSync', (p, ...rest) => {
+    if (p === lockFile) { const err = new Error('gone'); err.code = 'ENOENT'; throw err; }
+    return realStat.call(fs, p, ...rest);
+  });
+  const lockRace = await keeper.tick(cfg, { ...ctx, nextWindowCheckAt: 0 }, io);
+  mockStat.mock.restore();
+  fs.unlinkSync(lockFile);
+  assert.equal(lockRace.reason, 'another_worker');
+
+  // Mid-tick disable reports 'disabled' (not misleading 'window_due' or 'model_unavailable') and nullish send result becomes 'ambiguous'.
+  const f = fixture(t);
+  const disabledStatus = await keeper.tick(f.cfg, f.ctx, {
+    quota: async () => { f.cfg.window_keeper = { ...f.cfg.window_keeper, enabled: false }; return quota(); },
+    modelAllowed: async () => true,
+    send: async () => { throw Error('should not send'); },
+  });
+  assert.equal(disabledStatus.reason, 'disabled');
+
+  const f2 = fixture(t);
+  const ambigStatus = await keeper.tick(f2.cfg, f2.ctx, {
+    quota: async () => quota(),
+    modelAllowed: async () => true,
+    send: async () => null,
+  });
+  assert.equal(ambigStatus.reason, 'ambiguous');
+  assert.equal(f2.read().attempts[0].outcome, 'ambiguous');
+  assert.equal(f2.read().attempts[0].http_status, 0);
+
+  // initialize() creates state atomically without leftover .tmp files and preserves existing state on concurrent create.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mira-wk-init-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const freshCfg = b.deepMerge({}, b.DEFAULT_CONFIG);
+  freshCfg._config_path = path.join(dir, 'nested', 'config.json');
+  const id1 = keeper.initialize(freshCfg, ctx.membership.account_ref);
+  const id2 = keeper.initialize(freshCfg, ctx.membership.account_ref);
+  assert.equal(id1, id2);
+  const files = fs.readdirSync(path.join(dir, 'nested'));
+  assert.deepEqual(files, ['window-keeper.json']);
+});
